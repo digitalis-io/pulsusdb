@@ -4,7 +4,7 @@ use pulsus_language::error::LanguageError;
 use pulsus_language::form::{self, Filter};
 
 use super::grid::Grid;
-use super::registry::{Amount, COST, Label, Value};
+use super::registry::{Amount, COST, NamedLabel, Value};
 
 /// What one statement answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +12,7 @@ pub struct Question {
     pub amount: &'static Amount,
     /// The labels the statement groups by, in the registry's order, each
     /// once, the fixed texts left out.
-    pub labels: Vec<&'static Label>,
+    pub labels: Vec<NamedLabel>,
     pub filters: Vec<Filter<Value>>,
     pub grid: Grid,
 }
@@ -20,7 +20,7 @@ pub struct Question {
 impl Question {
     pub fn new(asked: &form::Asked<'_>) -> Result<Question, LanguageError> {
         let form = form::read(asked, &COST)?;
-        let is_of_lines = |label: &&Label| label.value.fixed(form.amount).is_none();
+        let is_of_lines = |named: &NamedLabel| named.label.value.fixed(form.amount).is_none();
         Ok(Question {
             amount: form.amount,
             labels: form.labels.into_iter().filter(is_of_lines).collect(),
@@ -70,6 +70,9 @@ mod tests {
         let without_resource = &DEFAULTS[..7];
         let with_zone = [without_resource, &["zone"]].concat();
         let with_sku = [&DEFAULTS[..], &["sku_id"]].concat();
+        const OF_TEAM: [&str; 3] = ["tag:team", "tag_type:team", "tag_state:team"];
+        let with_team = [&DEFAULTS[..], &OF_TEAM].concat();
+        let of_pay = "sum_over_time(costql:effective{\"tag:team\"=\"pay\"}[1d])";
         let cases: Vec<(String, &str, &[&str], &[&str])> = vec![
             (summed.to_owned(), effective, &DEFAULTS, &[]),
             (
@@ -154,6 +157,48 @@ mod tests {
                 &DEFAULTS,
                 &[],
             ),
+            (
+                format!("sum by (sub_account_name, sub_account) ({summed})"),
+                effective,
+                &["sub_account", "sub_account_name"],
+                &[],
+            ),
+            (
+                format!("sum by (\"tag:team\") ({summed})"),
+                effective,
+                &OF_TEAM,
+                &[],
+            ),
+            (
+                format!("sum by (\"tag:team\", \"tag_state:team\") ({summed})"),
+                effective,
+                &OF_TEAM,
+                &[],
+            ),
+            (
+                format!("sum by (\"tag_state:team\") ({summed})"),
+                effective,
+                &["tag_state:team"],
+                &[],
+            ),
+            (
+                of_pay.to_owned(),
+                effective,
+                &with_team,
+                &["tag:team = pay"],
+            ),
+            (
+                format!("sum without (\"tag:team\") ({of_pay})"),
+                effective,
+                &DEFAULTS,
+                &["tag:team = pay"],
+            ),
+            (
+                format!("sum({of_pay})"),
+                effective,
+                &[],
+                &["tag:team = pay"],
+            ),
         ];
         for (query, name, labels, filters) in cases {
             let question = match asked(&query, &[]) {
@@ -162,7 +207,11 @@ mod tests {
             };
             let amount = COST.name(name).and_then(|name| name.here.as_ref());
             assert_eq!(Some(question.amount), amount, "{query}");
-            let of_question: Vec<&str> = question.labels.iter().map(|label| label.name).collect();
+            let of_question: Vec<&str> = question
+                .labels
+                .iter()
+                .map(|label| &label.name[..])
+                .collect();
             // The month stands after the currencies.
             let (dates, others): (Vec<&str>, Vec<&str>) =
                 labels.iter().partition(|label| **label == "billing_month");
@@ -192,10 +241,12 @@ mod tests {
                                has costql:billed, costql:effective, costql:list, \
                                costql:contracted, costql:invoice";
         const UNKNOWN_LABEL: &str = "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
-             billing_account, sub_account, region, service_category, cloud_service, \
+             billing_account, sub_account, sub_account_name, region, service_category, cloud_service, \
              charge_category, resource_id, zone, resource_type, charge_class, \
              service_subcategory, host_provider, invoice_issuer, sku_id, sku_price_id, \
              commitment_discount_id, commitment_discount_status, commitment_discount_type, \
+             tag:<key>, tag_type:<key>, tag_state:<key>, focus:BillingAccountName, \
+             focus:ResourceName, focus:CommitmentDiscountName, focus:ChargeDescription, \
              currency, billing_currency, cost_basis, cost_origin, cost_kind";
         const PARAMETER: &str =
             "INVALID_CONTEXT: cost_fill_policy is not a parameter of this server";
@@ -309,6 +360,14 @@ mod tests {
                 UNKNOWN_LABEL.to_owned(),
             ),
             ("sum by (service) (SUMMED)", UNKNOWN_LABEL.to_owned()),
+            (
+                "sum by (\"alloc_tag:x\") (SUMMED)",
+                UNKNOWN_LABEL.replace("service is", "alloc_tag:x is"),
+            ),
+            (
+                "sum by (\"tag:\") (SUMMED)",
+                UNKNOWN_LABEL.replace("service is", "tag: is"),
+            ),
             ("sum without (currency) (SUMMED)", currency("currency")),
             (
                 "sum without (billing_currency) (SUMMED)",

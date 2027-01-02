@@ -448,6 +448,11 @@ const ROWS: &[Row] = &[
         check: |config| config.reader.cost_max_series == 12,
     },
     Row {
+        var: "PULSUS_SHOW_PERSONAL_DATA",
+        value: "t1,t2",
+        check: |config| config.reader.show_personal_data == ["t1", "t2"],
+    },
+    Row {
         var: "PULSUS_COST_MAX_ROWS_READ",
         value: "34",
         check: |config| config.reader.cost_max_rows_read == 34,
@@ -1227,6 +1232,43 @@ fn the_limits_of_a_cost_query_are_checked_at_start_up() {
     let defaults = pulsus_config::parse(None, None).expect("the defaults are accepted");
     assert_eq!(defaults.reader.cost_max_series, 10_000);
     assert_eq!(defaults.reader.cost_max_rows_read, 1_000_000_000);
+}
+
+/// T9 of query plan 4: the tenants whose personal data is shown.
+#[test]
+fn the_tenants_whose_data_is_shown() {
+    let _guard = support::lock_env();
+    support::clear_all();
+    let shown = |path: Option<&std::path::Path>| {
+        let config = pulsus_config::parse(path, None).map_err(|failure| failure.to_string())?;
+        pulsus_config::validate(&config).map_err(|failure| failure.to_string())?;
+        Ok::<_, String>(config.reader.show_personal_data)
+    };
+    assert_eq!(shown(None), Ok(Vec::new()));
+    for (value, expected) in [("t1,t2", &["t1", "t2"][..]), ("*", &["*"]), ("", &[])] {
+        support::set("PULSUS_SHOW_PERSONAL_DATA", value);
+        let expected = expected.iter().map(|tenant| (*tenant).to_owned());
+        assert_eq!(shown(None), Ok(expected.collect()), "{value}");
+    }
+    for value in ["t 1", "t1,,t2", "t1,*x"] {
+        support::set("PULSUS_SHOW_PERSONAL_DATA", value);
+        let refused = shown(None);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|text| text.contains("reader.show_personal_data")),
+            "{value}: {refused:?}"
+        );
+    }
+    support::clear_all();
+    let path = support::write_temp_yaml(
+        "show_personal_data.yaml",
+        "reader:\n  show_personal_data: [t1]\n",
+    );
+    assert_eq!(shown(Some(&path)), Ok(vec!["t1".to_owned()]));
+    support::set("PULSUS_SHOW_PERSONAL_DATA", "t2");
+    assert_eq!(shown(Some(&path)), Ok(vec!["t2".to_owned()]));
+    support::clear_all();
 }
 
 /// `PULSUS_MEMORY_LIMIT_BYTES` (issue #990): unset by default; from the

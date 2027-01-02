@@ -1853,6 +1853,7 @@ mod tests {
             parameters: "test_",
             member: "test",
             answer: LANGUAGES[0].answer,
+            hides: |_| false,
         };
         let other = ExactAnswer {
             language: &OTHER,

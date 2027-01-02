@@ -15,6 +15,7 @@ use pulsus_clickhouse::{
 use pulsus_config::Config;
 use pulsus_costql::part::encode::LINE_TABLE;
 use pulsus_costql::query::BillTables;
+use pulsus_language::privacy::ShownTenants;
 use pulsus_read::languages::LanguageTables;
 use pulsus_read::{EngineConfig, LabelCache, LabelCacheConfig, MetricsConfig, TraceReadConfig};
 use pulsus_schema::{NameCatalogue, SchemaError};
@@ -449,6 +450,7 @@ fn bill_tables_from(config: &Config) -> BillTables {
         lines: format!("{LINE_TABLE}{dist}"),
         most_series: config.reader.cost_max_series,
         most_rows_read: config.reader.cost_max_rows_read,
+        shown_tenants: ShownTenants(config.reader.show_personal_data.clone()),
     }
 }
 

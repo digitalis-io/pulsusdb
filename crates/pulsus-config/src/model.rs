@@ -743,6 +743,9 @@ pub struct ReaderConfig {
     /// `PULSUS_COST_MAX_ROWS_READ`: the most rows such a query may read, on
     /// all servers together. >= 1.
     pub cost_max_rows_read: u64,
+    /// `PULSUS_SHOW_PERSONAL_DATA`: the tenants whose mail addresses and
+    /// phone numbers a query shows as they were delivered; `*` is every one.
+    pub show_personal_data: Vec<String>,
 }
 
 impl Default for ReaderConfig {
@@ -800,6 +803,7 @@ impl Default for ReaderConfig {
             profiles_max_nodes_max: 1_048_576,
             cost_max_series: 10_000,
             cost_max_rows_read: 1_000_000_000,
+            show_personal_data: Vec::new(),
         }
     }
 }

@@ -12,6 +12,7 @@
 //! | [`errors`] | the code, the HTTP status and the `errorType` of a refusal |
 //! | [`sources`] | the claimed rows of the sources and their manifests, and the statements over them |
 //! | [`register`] | what a registration is answered |
+//! | [`secrets`] | the secret with which a tenant's personal data is masked |
 //! | [`create`] | what a create may say, and which import it names |
 //! | [`answer`] | what a create, a part, a commit and a replay are answered |
 //! | [`part`] | the faults of a part, and the inserts of its lines |
@@ -33,5 +34,6 @@ pub mod part;
 pub mod publications;
 pub mod publish;
 pub mod register;
+pub mod secrets;
 pub mod sources;
 pub mod verdict;

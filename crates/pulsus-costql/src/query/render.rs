@@ -5,7 +5,7 @@ use pulsus_model::MatchOp;
 
 use super::bills::Picked;
 use super::question::Question;
-use super::registry::{Amount, Label, Source, telling};
+use super::registry::{Amount, NamedLabel, Source, telling};
 use super::{Asking, BillTables};
 use crate::catalogue::{DateBasis, Span, bills_reported, published_batches, sources_reported};
 use crate::coverage::{Levels, Side, Tells};
@@ -30,8 +30,8 @@ LIMIT {series_limit:UInt64}";
 
 /// How far each source of the tenant has reported.
 pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
-    let accounts = conditions(question, " AND ", |label| {
-        (label.value.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
+    let accounts = conditions(question, " AND ", |named| {
+        (named.label.value.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
     });
     let is_pattern = |operator: MatchOp| matches!(operator, MatchOp::Re | MatchOp::Nre);
     let filters = question.filters.iter().enumerate();
@@ -46,8 +46,8 @@ pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
         &accounts,
         &patterns,
     );
-    let sent = values_sent(question, |label, operator| {
-        label.value.tells == Some(Tells::Accounts) || is_pattern(operator)
+    let sent = values_sent(question, |named, operator| {
+        named.label.value.tells == Some(Tells::Accounts) || is_pattern(operator)
     });
     Statement {
         sql: statement.sql,
@@ -94,7 +94,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
     // The rows of a series have its labels alone.
     let in_labels = |tells: Tells| {
         let mut labels = question.labels.iter();
-        let at = labels.position(|label| label.value.tells == Some(tells));
+        let at = labels.position(|named| named.label.value.tells == Some(tells));
         format!("labels[{}]", at.map_or(0, |at| at + 1))
     };
     let (from, mut of_windows) = level_of("reported_from", &reported.windows_from, in_labels);
@@ -200,7 +200,7 @@ pub fn bill_points(
     let times = times.map(|period| format!("({},{})", period.from, period.until));
     let has_month = labels
         .iter()
-        .any(|label| label.value.source == Source::BillMonth);
+        .any(|named| named.label.value.source == Source::BillMonth);
     let months = has_month.then(|| {
         let months = periods.iter().map(|period| format!("'{}'", period.month()));
         ("months", list(months.collect()))
@@ -236,7 +236,7 @@ fn named(
 fn conditions(
     question: &Question,
     begins: &str,
-    value_of: impl Fn(&Label) -> Option<String>,
+    value_of: impl Fn(&NamedLabel) -> Option<String>,
 ) -> String {
     let filters = question.filters.iter().enumerate();
     filters
@@ -250,7 +250,7 @@ fn conditions(
 /// The values of the filters that a statement uses.
 fn values_sent(
     question: &Question,
-    is_used: impl Fn(&Label, MatchOp) -> bool,
+    is_used: impl Fn(&NamedLabel, MatchOp) -> bool,
 ) -> Vec<(String, String)> {
     let filters = question.filters.iter().enumerate();
     filters
@@ -275,7 +275,7 @@ fn bounds(side: Side, levels: &Levels<u32>, amount: &Amount) -> (String, Vec<(St
     if levels.lists.iter().all(|list| list.values.is_empty()) {
         return (String::new(), Vec::new());
     }
-    let in_lines = |tells: Tells| expression(telling(tells), amount);
+    let in_lines = |tells: Tells| expression(&telling(tells), amount);
     let (limit, parameters) = level_of(name, levels, in_lines);
     let condition = format!("{LINE}toUnixTimestamp(ChargePeriodStart) {compared} {limit}");
     (condition, parameters)
@@ -332,14 +332,14 @@ fn quoted(key: &[String]) -> String {
 }
 
 /// A label's value in the statement: the empty text where a line has none.
-fn expression(label: &Label, amount: &Amount) -> String {
-    match label.value.source {
+fn expression(named: &NamedLabel, amount: &Amount) -> String {
+    match named.label.value.source {
         Source::Column(column) => format!("ifNull({column}, '')"),
         Source::BillMonth => format!(
             "transform({PERIOD}, {{periods:Array(Tuple(UInt32, UInt32))}}, \
              {{months:Array(String)}}, '')"
         ),
-        _ => format!("'{}'", label.value.fixed(amount).unwrap_or_default()),
+        _ => format!("'{}'", named.label.value.fixed(amount).unwrap_or_default()),
     }
 }
 
@@ -356,6 +356,8 @@ fn condition(operator: MatchOp, value: &str, i: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use pulsus_language::privacy::ShownTenants;
+
     use super::*;
     use crate::coverage::ReportedRow;
     use crate::coverage::testing::{complete, day, four_sources};
@@ -365,6 +367,7 @@ mod tests {
     use crate::query::{Asked, BillTables, Next, compile};
 
     const PLANNED: &str = include_str!("../../tests/files/cost_points.sql");
+    const PLANNED_BY_TAG: &str = include_str!("../../tests/files/cost_points_by_tag.sql");
     const REPORTED: &str = include_str!("../../tests/files/statements.sql");
 
     fn asked(query: &str, times: Times, tables: &BillTables) -> Asked {
@@ -482,6 +485,118 @@ mod tests {
             texts(&filtered.parameters)[12..],
             [("match_0", "a"), ("match_1", "b")]
         );
+    }
+
+    /// T4 of query plan 4: what the new labels read, each part once.
+    #[test]
+    fn the_text_of_a_question_by_tag() {
+        let team = PLANNED_BY_TAG.trim_end();
+        let of_november = |query: &str, tables: &BillTables| {
+            costs(query, Times::instant(DECEMBER), tables, &as_they_came())
+        };
+        let by = |labels: &str, filters: &str| {
+            format!("sum by ({labels}) (sum_over_time(costql:effective{filters}[30d]))")
+        };
+        let by_team = of_november(&by(r#""tag:team""#, ""), &single());
+        assert_eq!(by_team.sql, team);
+        assert_eq!(texts(&by_team.parameters)[12..], [("tag_0", "team")]);
+        assert_eq!(
+            of_november(&by(r#""tag:team""#, ""), &cluster()).sql,
+            team.replace(
+                "pulsus.focus_rows_CostAndUsage",
+                "pulsus.focus_rows_CostAndUsage_dist"
+            )
+            .replace(
+                "pulsus.cost_publications",
+                "clusterAllReplicas('prod', pulsus.cost_publications)"
+            )
+        );
+
+        // A tenant whose data is shown: no `mask`, and no secret is read.
+        let shown = BillTables {
+            shown_tenants: ShownTenants(vec!["t1".to_owned()]),
+            ..single()
+        };
+        let secret = team
+            .find("(SELECT substring(any(secret)")
+            .expect("the part");
+        let tags = team.find("raw -> multiIf(startsWith").expect("the part");
+        let plain = [&team[..secret], &team[tags..]].concat();
+        let plain = plain.replace("mask(JSONExtractString", "(JSONExtractString");
+        assert_eq!(of_november(&by(r#""tag:team""#, ""), &shown).sql, plain);
+
+        // A name.
+        let by_name = of_november(&by("sub_account_name", ""), &single());
+        let of_name = |value: &str| {
+            PLANNED
+                .trim_end()
+                .replace("ifNull(ServiceProviderName, '')", value)
+        };
+        let reads = &team[team.find(" AS start_ms,").expect("the parts")..tags];
+        let reads = reads.trim_end().trim_end_matches(',');
+        assert_eq!(
+            by_name.sql,
+            of_name("mask(ifNull(SubAccountName, ''))").replace(" AS start_ms", reads)
+        );
+        assert_eq!(by_name.parameters.len(), 12);
+        let name_shown = of_november(&by("sub_account_name", ""), &shown);
+        assert_eq!(name_shown.sql, of_name("ifNull(SubAccountName, '')"));
+
+        // Two keys, one of them in a filter and in the grouping, each read
+        // once; of a key with a quote nothing is in the text.
+        let two = r#"{"tag:team"!="pay", "tag_state:k'e\\y"!="value", "tag_type:team"="string"}"#;
+        let two = of_november(&by(r#""tag:team", "tag_state:k'e\\y""#, two), &single());
+        let read_once = |number: usize| {
+            let read = format!(
+                "JSONExtractRaw(ifNull(Tags, ''), {{tag_{number}:String}}) AS tag_{number}"
+            );
+            two.sql.matches(&read).count()
+        };
+        assert_eq!([0, 1, 2].map(read_once), [1, 1, 0]);
+        assert_eq!(two.sql.matches("JSONExtractRaw(").count(), 2);
+        assert!(!two.sql.contains("k'e"), "{}", two.sql);
+        assert!(two.sql.contains(
+            "SELECT [tag_value(tag_0), tag_type(tag_0), tag_state(tag_0), tag_state(tag_1), ifNull(BillingCurrency"
+        ));
+        assert_eq!(
+            texts(&two.parameters)[12..],
+            [
+                ("tag_0", "team"),
+                ("tag_1", r"k'e\y"),
+                ("match_0", "pay"),
+                ("match_1", "value"),
+                ("match_2", "string"),
+            ]
+        );
+
+        // A filter on a text holds for none that is untagged.
+        let text = "tag_value(tag_0)";
+        for (filter, line) in [
+            (
+                r#""tag:team"="a""#,
+                format!("{text} != '' AND {text} = {{match_0:String}}"),
+            ),
+            (
+                r#""tag:team"!="a""#,
+                format!("{text} != '' AND {text} != {{match_0:String}}"),
+            ),
+            (
+                r#""tag:team"=~"a""#,
+                format!("{text} != '' AND match({text}, {{match_0:String}})"),
+            ),
+            (
+                r#""tag:team"!~"a""#,
+                format!("{text} != '' AND NOT match({text}, {{match_0:String}})"),
+            ),
+            (
+                r#""tag_state:team"!="value""#,
+                "tag_state(tag_0) != {match_0:String}".to_owned(),
+            ),
+        ] {
+            let filtered = of_november(&by_provider(&format!("{{{filter}}}")), &single());
+            let line = format!("\n              AND {line}\n            GROUP BY");
+            assert!(filtered.sql.contains(&line), "{}", filtered.sql);
+        }
     }
 
     /// T9: how far each source has reported.
@@ -811,6 +926,22 @@ mod tests {
             ["periods", "series_limit", "match_0"],
             "{sent:?}"
         );
+
+        // By a tag.
+        let by_team = r#"sum by ("tag:team") (sum_over_time(costql:invoice[1692h]))"#;
+        let by_team = of_bills(by_team, &single());
+        let parts = PLANNED_BY_TAG
+            .split(" AS start_ms,\n                 ")
+            .nth(1);
+        let parts = parts.and_then(|rest| rest.split("\n            SELECT [").next());
+        let parts = parts.expect("the parts");
+        let without_month = [&planned[..month], &planned[after..]].concat();
+        let labels = "SELECT [tag_value(tag_0), tag_type(tag_0), tag_state(tag_0), ";
+        assert_eq!(
+            by_team.sql,
+            without_month.replace("SELECT [", &format!("WITH {parts}\n            {labels}"))
+        );
+        assert!(texts(&by_team.parameters).contains(&("tag_0", "team")));
     }
 
     /// T4: which bills there are.

@@ -26,6 +26,8 @@ pub struct Language {
     /// Its member of the response.
     pub member: &'static str,
     pub answer: AnswerIt,
+    /// Whether the values of a label are left out of a log.
+    pub hides: fn(label: &str) -> bool,
 }
 
 pub static LANGUAGES: &[Language] = &[Language {
@@ -33,6 +35,7 @@ pub static LANGUAGES: &[Language] = &[Language {
     parameters: "cost_",
     member: "cost",
     answer: |reading, asked| Box::pin(answer_cost(reading, asked)),
+    hides: pulsus_costql::query::privacy::hides,
 }];
 
 /// Where each language's tables are; `None` answers that there are none.
@@ -79,6 +82,11 @@ pub fn of(plan: &QueryPlan) -> Option<&'static Language> {
         .find_map(|selector| of_name(selector.metric_name.as_deref()?))
 }
 
+/// Whether a language hides the values of `label`.
+pub fn hide(label: &str) -> bool {
+    LANGUAGES.iter().any(|language| (language.hides)(label))
+}
+
 /// The parameters sent to a language: the request's pairs, then the comment
 /// lines `# <name>=<value>` before the first line of the query that is
 /// neither empty nor a comment, as far as the name begins with a
@@ -109,6 +117,24 @@ mod tests {
     use pulsus_promql::plan::{DEFAULT_LOOKBACK_MS, PlanParams};
 
     use super::*;
+
+    /// T8 of query plan 4.
+    #[test]
+    fn whose_values_are_hidden() {
+        for label in ["tag:owner", "sub_account_name", "focus:ResourceName"] {
+            assert!(hide(label), "{label}");
+        }
+        for label in [
+            "tag_state:owner",
+            "tag_type:owner",
+            "provider",
+            "owner",
+            "tag:",
+            "",
+        ] {
+            assert!(!hide(label), "{label}");
+        }
+    }
 
     /// T9.
     #[test]

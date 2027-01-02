@@ -250,7 +250,7 @@ fn every_listed_set_of_spellings_is_the_set_the_server_accepts() {
     }
 }
 
-/// Asserts the model's sequence-valued paths are exactly the three list
+/// Asserts the model's sequence-valued paths are exactly the four list
 /// fields, so a new one fails here until it is handled, and returns the
 /// key set of a serialised element of each list that holds mappings.
 fn element_keys() -> Vec<(&'static str, BTreeSet<String>)> {
@@ -265,7 +265,12 @@ fn element_keys() -> Vec<(&'static str, BTreeSet<String>)> {
         .collect();
     assert_eq!(
         lists,
-        ["clickhouse.servers", "peers", "traceql_indexed_attributes"],
+        [
+            "clickhouse.servers",
+            "peers",
+            "reader.show_personal_data",
+            "traceql_indexed_attributes"
+        ],
         "the model's list fields"
     );
     let server = pulsus_config::ChServerEntry {

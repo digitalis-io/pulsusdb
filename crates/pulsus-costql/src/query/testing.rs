@@ -1,6 +1,7 @@
 //! Queries as a request's handler has them, for the tests of this folder.
 
 use pulsus_language::form::Asked;
+use pulsus_language::privacy::ShownTenants;
 use pulsus_promql::QueryPlan;
 use pulsus_promql::parser::Expr;
 use pulsus_promql::plan::{DEFAULT_LOOKBACK_MS, PlanParams};
@@ -52,6 +53,7 @@ pub fn single() -> BillTables {
         lines: "focus_rows_CostAndUsage".to_owned(),
         most_series: 10_000,
         most_rows_read: 1_000_000_000,
+        shown_tenants: ShownTenants::default(),
     }
 }
 

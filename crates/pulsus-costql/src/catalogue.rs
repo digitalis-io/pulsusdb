@@ -263,6 +263,7 @@ mod tests {
     use pulsus_delivery::publications::{
         newest_epoch_statement, scope_publications_statement, source_publications_statement,
     };
+    use pulsus_delivery::secrets::SecretRow;
     use pulsus_delivery::sources::{
         ManifestRow, SourceRow, newest_manifest_statement, source_list_statement,
     };
@@ -628,6 +629,7 @@ mod tests {
             (DigestRow::COLUMN_NAMES, "cost_import_digests"),
             (PublicationRow::COLUMN_NAMES, "cost_publications"),
             (line_columns().as_slice(), LINE_TABLE),
+            (SecretRow::COLUMN_NAMES, "masking_secrets"),
         ] {
             let mut declared = declared_columns(table);
             declared.retain(|name| name != "INDEX");

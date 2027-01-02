@@ -52,15 +52,15 @@ fn repo_root() -> std::path::PathBuf {
         .expect("the crate directory resolves")
 }
 
-/// The inventory, single-node: one database, 39 tables, 34 views, and
+/// The inventory, single-node: one database, 40 tables, 34 views, and
 /// nothing else. No `Replicated*` engine, no `Distributed` wrapper, no `ON
 /// CLUSTER`.
 #[test]
 fn the_single_node_render_is_the_whole_inventory_with_every_token_resolved() {
     let stmts = rendered_statements(&single());
-    assert_eq!(stmts.len(), 74, "statement count");
+    assert_eq!(stmts.len(), 75, "statement count");
     assert_eq!(starting_with(&stmts, "CREATE DATABASE"), 1);
-    assert_eq!(starting_with(&stmts, "CREATE TABLE"), 39);
+    assert_eq!(starting_with(&stmts, "CREATE TABLE"), 40);
     assert_eq!(starting_with(&stmts, "CREATE MATERIALIZED VIEW"), 34);
 
     let text = rendered(&single());
@@ -1822,6 +1822,7 @@ fn the_cluster_wide_replica_set_is_exactly_the_catalog_tables() {
             "cost_manifests",
             "cost_publications",
             "cost_sources",
+            "masking_secrets",
             "metric_metadata",
             "profile_locations",
             "profile_settings",
@@ -7171,7 +7172,7 @@ fn every_table_keeps_replaced_parts_sixty_seconds_and_flushes_what_it_merges_and
                 );
             }
         }
-        assert_eq!(tables, 39, "{what}: table count");
+        assert_eq!(tables, 40, "{what}: table count");
     }
 }
 
@@ -7320,6 +7321,49 @@ fn each_language_has_its_delivery_tables() {
         " bases ",
     ] {
         assert!(!all.contains(of_one), "{of_one:?} is one language's alone");
+    }
+}
+
+/// §3 of CostQL's query plan 4: one table of secrets for every language, on
+/// every server, and a token that outlives each row.
+#[test]
+fn the_secrets_have_one_table() {
+    const TABLE: &str = "\
+CREATE TABLE IF NOT EXISTS pulsus.masking_secrets{on_cluster}
+(
+tenant_id LowCardinality(String),
+secret String,
+claim_id UInt128
+)
+ENGINE = {engine}
+ORDER BY tenant_id
+SETTINGS
+{window}
+old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192;";
+    let trimmed = |statement: &str| {
+        let lines: Vec<&str> = statement.lines().map(str::trim).collect();
+        lines.join("\n")
+    };
+    for (ctx, on_cluster, engine, window) in [
+        (
+            single(),
+            "",
+            "MergeTree",
+            "non_replicated_deduplication_window = 2000000000,",
+        ),
+        (
+            clustered(),
+            " ON CLUSTER 'prod'",
+            "ReplicatedMergeTree('/clickhouse/tables/all/pulsus.masking_secrets', '{replica}')",
+            "replicated_deduplication_window = 2000000000, \
+             replicated_deduplication_window_seconds = 3153600000,",
+        ),
+    ] {
+        let expected = TABLE
+            .replace("{on_cluster}", on_cluster)
+            .replace("{engine}", engine)
+            .replace("{window}", window);
+        assert_eq!(trimmed(&create_of(&ctx, "masking_secrets")), expected);
     }
 }
 

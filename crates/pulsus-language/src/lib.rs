@@ -9,6 +9,7 @@
 //! | [`form`] | which plan is a question, and what is refused |
 //! | [`matches`] | whether a value passes a filter |
 //! | [`period`] | whether a month counts in a range of time |
+//! | [`privacy`] | what is personal in a text, and what stands in its place |
 //! | [`registry`] | what a name and a label is |
 //! | [`statement`] | what is sent to ClickHouse: a text and its parameters |
 
@@ -17,5 +18,6 @@ pub mod error;
 pub mod form;
 pub mod matches;
 pub mod period;
+pub mod privacy;
 pub mod registry;
 pub mod statement;

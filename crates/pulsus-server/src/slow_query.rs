@@ -947,9 +947,13 @@ mod tests {
     }
 
     fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+        capture_at("info")
+    }
+
+    fn capture_at(level: &str) -> (Captured, tracing::subscriber::DefaultGuard) {
         let captured = Captured::default();
         let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+            .with_env_filter(tracing_subscriber::EnvFilter::new(level))
             .with_writer(captured.clone())
             .with_ansi(false)
             .without_time()
@@ -1544,6 +1548,70 @@ mod tests {
             failed.len(),
             failed.join("\n")
         );
+    }
+
+    /// T8 of query plan 4: what stands beside a label that can name a person
+    /// is no part of the log, whatever it holds.
+    #[tokio::test]
+    async fn a_value_beside_a_label_of_personal_data_is_not_logged() {
+        let (captured, _guard) = capture();
+        let app = router(Some(Duration::ZERO));
+        for (query, logged) in [
+            (
+                r#"x{"tag:owner"="Ana Lima"}"#,
+                r#"x{"tag:owner"="<redacted>"}"#,
+            ),
+            (
+                r#"x{"tag:owner"="Ana Lima", region="x"}"#,
+                r#"x{"tag:owner"="<redacted>", region="x"}"#,
+            ),
+            (
+                r#"x{'tag:owner' != 'Ana'}"#,
+                r#"x{'tag:owner' != "<redacted>"}"#,
+            ),
+            (
+                r#"x{`tag:owner`=~ `Ana.*`}"#,
+                r#"x{`tag:owner`=~ "<redacted>"}"#,
+            ),
+            (
+                r#"x{"tag:owner" !~"Ana"}"#,
+                r#"x{"tag:owner" !~"<redacted>"}"#,
+            ),
+            (
+                r#"x{sub_account_name="Ana", "focus:ResourceName"="Ana"}"#,
+                r#"x{sub_account_name="<redacted>", "focus:ResourceName"="<redacted>"}"#,
+            ),
+            (
+                r#"x{"tag_state:owner"="value", owner="Ana", region="a"}"#,
+                r#"x{"tag_state:owner"="value", owner="Ana", region="a"}"#,
+            ),
+            (
+                r#"sum by ("tag:owner", "tag:team") (x)"#,
+                r#"sum by ("tag:owner", "tag:team") (x)"#,
+            ),
+        ] {
+            send(&app, get(&format!("/api/v1/query?query={}", enc(query)))).await;
+            let lines = captured.slow_lines();
+            let line = lines.last().expect("a line");
+            assert_eq!(fields(line).get("query").map(String::as_str), Some(logged));
+        }
+    }
+
+    /// T8b of query plan 4: of a request's address the log has the path.
+    #[tokio::test]
+    async fn a_request_is_logged_by_its_path() {
+        let (captured, _guard) = capture_at("debug");
+        let app = router(None);
+        for path in ["/api/v1/query", "/admin/api/v1/status"] {
+            let before = captured.0.lock().unwrap().len();
+            send(&app, get(&format!("{path}?query=ana%40example.com"))).await;
+            let logged = captured.0.lock().unwrap()[before..].to_vec();
+            let logged = String::from_utf8(logged).expect("the log is text");
+            assert!(logged.contains(&format!("path={path}")), "{logged}");
+            assert!(logged.contains("method=GET"), "{logged}");
+            assert!(!logged.contains("ana"), "{logged}");
+            assert!(!logged.contains("query="), "{logged}");
+        }
     }
 
     /// Issue #956 review r4: an explain-only request is not served, so it

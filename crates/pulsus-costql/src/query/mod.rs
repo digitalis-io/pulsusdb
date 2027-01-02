@@ -11,14 +11,18 @@
 //! | [`bills`] | which whole bills a range picks, and the state of each |
 //! | [`money`] | how money is rounded and printed |
 //! | [`notes`] | what an answer says beside its amounts |
+//! | [`privacy`] | which columns can hold personal data |
+//! | [`tags`] | what a tag is: its text, its type and its state |
 
 pub mod bills;
 pub mod grid;
 pub mod money;
 pub mod notes;
+pub mod privacy;
 pub mod question;
 pub mod registry;
 pub mod render;
+pub mod tags;
 #[cfg(test)]
 pub(crate) mod testing;
 
@@ -32,6 +36,7 @@ use pulsus_delivery::kind::DataKind;
 use pulsus_language::answer::{Answer, Series};
 use pulsus_language::error::{LanguageError, is_not_readable};
 use pulsus_language::form;
+use pulsus_language::privacy::ShownTenants;
 use pulsus_language::statement::Statement;
 use question::Question;
 
@@ -55,6 +60,8 @@ pub struct BillTables {
     pub most_series: u64,
     /// `PULSUS_COST_MAX_ROWS_READ`.
     pub most_rows_read: u64,
+    /// `PULSUS_SHOW_PERSONAL_DATA`.
+    pub shown_tenants: ShownTenants,
 }
 
 /// Who asks, and where.
@@ -172,14 +179,14 @@ impl Asked {
         let filters: Vec<SourceFilter<'_>> = question
             .filters
             .iter()
-            .filter_map(|(label, operator, value)| {
-                Some((label.value.tells?, *operator, &value[..]))
+            .filter_map(|(named, operator, value)| {
+                Some((named.label.value.tells?, *operator, &value[..]))
             })
             .collect();
         let labels: Vec<Option<Tells>> = question
             .labels
             .iter()
-            .map(|label| label.value.tells)
+            .map(|named| named.label.value.tells)
             .collect();
         let in_scope = InScope::new(sources, &filters, &labels);
         let epoch = rows.iter().map(|row| row.last_epoch).max();
@@ -401,7 +408,7 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
     } = taken;
     let of_lines = || question.labels.iter().zip(&labels);
     let currency = of_lines()
-        .find(|(label, _)| registry::is_currency(label))
+        .find(|(named, _)| registry::is_currency(named.label))
         .map_or("", |(_, value)| value);
     let stamps = &question.grid.stamps;
     points.sort_unstable_by_key(|(number, _)| *number);
@@ -415,12 +422,12 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
         });
     let fixed = registry::LABELS
         .iter()
-        .filter_map(|label| Some((label, label.value.fixed(question.amount)?)));
+        .filter_map(|label| Some((label.name, label.value.fixed(question.amount)?)));
     let mut shown: Vec<(String, String)> = of_lines()
-        .map(|(label, value)| (*label, value.as_str()))
+        .map(|(named, value)| (&named.name[..], value.as_str()))
         .chain(fixed)
         .filter(|(_, value)| !value.is_empty())
-        .map(|(label, value)| (label.name.to_owned(), value.to_owned()))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     shown.sort_unstable();
     Answered {
@@ -585,7 +592,7 @@ mod tests {
         let tables = single();
         let text = |code| tables.refusal(code).map(|refused| refused.to_string());
         assert_eq!(
-            [60, 158, 369, 241].map(text),
+            [60, 158, 369, 395, 241].map(text),
             [
                 Some("SOURCE_UNAVAILABLE: this database was built without CostQL".to_owned()),
                 Some(
@@ -595,6 +602,10 @@ mod tests {
                 ),
                 Some(
                     "SOURCE_UNAVAILABLE: not every bill line can be read now; send it again"
+                        .to_owned()
+                ),
+                Some(
+                    "SOURCE_UNAVAILABLE: the masking secret cannot be read now; send it again"
                         .to_owned()
                 ),
                 None,

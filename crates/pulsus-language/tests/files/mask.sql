@@ -1,0 +1,4 @@
+(SELECT substring(any(secret), 1 + throwIf(count() = 0, 'no masking secret')) FROM pulsus.masking_secrets WHERE tenant_id = {tenant:String}) AS masking_secret,
+                 text -> if(position(text, '@') = 0 AND position(text, '+') = 0, text, arrayStringConcat(arrayMap(
+                     (before, found) -> concat(before, if(found = '', '', concat('[masked:', substring(hex(SHA256(concat(masking_secret, found))), 1, 16), ']'))),
+                     splitByRegexp('(?:[A-Za-z0-9._%+\'-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)|(?:\\+[0-9](?:[ .()-]{0,2}[0-9]){7,14}(?:@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)?)', text), arrayPushBack(extractAll(text, concat('(', '(?:[A-Za-z0-9._%+\'-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)|(?:\\+[0-9](?:[ .()-]{0,2}[0-9]){7,14}(?:@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)?)', ')')), '')))) AS mask

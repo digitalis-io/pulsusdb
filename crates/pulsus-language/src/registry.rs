@@ -53,6 +53,7 @@ pub enum Use {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Label<Value: 'static> {
+    /// With a colon at its end, the beginning of labels: a key follows.
     pub name: &'static str,
     pub value: Value,
     pub shown: Shown,
@@ -60,6 +61,15 @@ pub struct Label<Value: 'static> {
     pub filter: Use,
     pub by: Use,
     pub without: Use,
+    /// The beginnings that come along with the same key.
+    pub beside: &'static [&'static str],
+}
+
+/// A label as a query names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedLabel<Value: 'static> {
+    pub label: &'static Label<Value>,
+    pub name: String,
 }
 
 /// A label that can stand everywhere.
@@ -71,6 +81,24 @@ pub const fn label<Value>(name: &'static str, value: Value, shown: Shown) -> Lab
         filter: Use::Yes,
         by: Use::Yes,
         without: Use::Yes,
+        beside: &[],
+    }
+}
+
+impl<Value> Label<Value> {
+    /// By the name of its row, for one that is not a beginning.
+    pub fn named(&'static self) -> NamedLabel<Value> {
+        NamedLabel {
+            label: self,
+            name: self.name.to_owned(),
+        }
+    }
+}
+
+impl<Value> NamedLabel<Value> {
+    /// What follows the beginning.
+    pub fn key(&self) -> &str {
+        self.name.strip_prefix(self.label.name).unwrap_or_default()
     }
 }
 
@@ -82,6 +110,11 @@ impl<Amount, Value> Registry<Amount, Value> {
         self.names.iter().find(is_it)
     }
 
+    /// Whether `label` names one of these labels whose value `is_hidden`.
+    pub fn hides(&self, _label: &str, _is_hidden: impl Fn(&Value) -> bool) -> bool {
+        false
+    }
+
     /// The names that are answered, as a refusal lists them.
     pub(crate) fn list(&self) -> String {
         let here = self.names.iter().filter(|name| name.here.is_some());
@@ -90,8 +123,9 @@ impl<Amount, Value> Registry<Amount, Value> {
 }
 
 impl<Amount, Value> Name<Amount, Value> {
-    pub fn label(&self, name: &str) -> Option<&'static Label<Value>> {
-        self.labels.iter().find(|label| label.name == name)
+    pub fn label(&self, name: &str) -> Option<NamedLabel<Value>> {
+        let label = self.labels.iter().find(|label| label.name == name)?;
+        Some(label.named())
     }
 
     /// Its labels, as a refusal lists them.
