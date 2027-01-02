@@ -188,16 +188,14 @@ impl Manifest {
 
     /// The providers that it names; `None` if a line can have any other.
     fn only_providers(&self) -> Option<&[String]> {
-        None
+        let named = self.named_providers.as_deref();
+        named.filter(|_| !self.other_providers)
     }
 
     /// The providers its lines can have, the empty text for lines without
     /// one; `None` for any.
     pub fn providers(&self) -> Option<Vec<String>> {
-        if self.other_providers {
-            return None;
-        }
-        let mut providers = self.named_providers.clone()?;
+        let mut providers = self.only_providers()?.to_vec();
         if self.can_lack_provider() {
             providers.push(String::new());
         }
@@ -223,11 +221,7 @@ impl Manifest {
             let must = format!("must stay {stays}, {as_in}; register a new source");
             return refuse("time.granularity", must);
         }
-        let named = |manifest: &Manifest| {
-            let names = manifest.named_providers.clone();
-            names.filter(|_| !manifest.other_providers)
-        };
-        match (named(newest), named(self)) {
+        match (newest.only_providers(), self.only_providers()) {
             (None, Some(_)) => {
                 return refuse("providers", format!("must stay open to any, {as_in}"));
             }

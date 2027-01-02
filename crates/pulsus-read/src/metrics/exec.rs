@@ -887,6 +887,7 @@ impl MetricsEngine {
         self
     }
 
+    /// What the request asks of a language that is asked through PromQL.
     pub fn with_language_request(mut self, wanted: crate::languages::Wanted) -> Self {
         self.wanted = wanted;
         self

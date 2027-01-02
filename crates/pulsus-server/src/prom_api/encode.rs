@@ -818,15 +818,8 @@ pub(crate) fn query_response_annotated(
             items.sort_by(|a, b| a.labels.cmp(&b.labels));
             cut_to(items, n)
         }
-        (QueryResult::Exact(answer), limit) => {
-            for series in &mut answer.series {
-                series.labels.sort();
-            }
-            answer
-                .series
-                .sort_by(|one, other| one.labels.cmp(&other.labels));
-            limit.is_some_and(|n| cut_to(&mut answer.series, n))
-        }
+        // The language has cut it, since what it says follows its series.
+        (QueryResult::Exact(answer), _) => answer.cut,
         _ => false,
     };
     let mut annotations = annotations;
