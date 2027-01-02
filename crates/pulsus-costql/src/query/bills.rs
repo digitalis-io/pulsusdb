@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use clickhouse::Row;
+use pulsus_language::period::{self, mostly_held};
 use serde::{Deserialize, Serialize};
 
 use crate::coverage::{DAY_SECONDS, Source, Standing};
@@ -35,10 +36,12 @@ impl Period {
 
     /// The range holds more than half of it, or exactly its first half.
     fn is_mostly_in(&self, range: &Range) -> bool {
-        let (from, until) = (i64::from(self.from), i64::from(self.until));
-        let held = range.until.min(until) - range.from.max(from);
-        let twice = 2 * held.max(0);
-        twice > until - from || (twice == until - from && range.from <= from)
+        let in_milliseconds = |from: i64, until: i64| period::Range {
+            from_ms: from * 1_000,
+            until_ms: until * 1_000,
+        };
+        let period = in_milliseconds(self.from.into(), self.until.into());
+        mostly_held(period, &in_milliseconds(range.from, range.until))
     }
 
     /// It runs now, and the range begins on a first day, reaches into it and

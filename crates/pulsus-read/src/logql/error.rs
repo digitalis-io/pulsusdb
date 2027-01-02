@@ -715,9 +715,9 @@ pub enum ReadError {
     #[error("internal error: {0}")]
     Contract(crate::metrics::render::check::Breach),
 
-    /// What CostQL refuses, answered as it says.
-    #[error("{}", .0.text())]
-    Cost(#[from] pulsus_costql::errors::CostError),
+    /// What a language asked through PromQL refuses, answered as it says.
+    #[error("{0}")]
+    Language(#[from] pulsus_language::error::LanguageError),
 
     /// Issue M6-09: a metric query whose log range carries a pipeline
     /// stage beyond plain line filters (a parser, label filter,

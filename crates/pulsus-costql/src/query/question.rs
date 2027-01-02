@@ -1,288 +1,53 @@
-//! Which plan asks which question, and what is refused before any read.
+//! A cost name's question: what one statement answers.
 
-use pulsus_model::MatchOp;
-use pulsus_promql::parser::Expr;
-use pulsus_promql::plan::RangeSource;
-use pulsus_promql::{
-    AggOp, KeptLabels, OverTimeFn, PlanExpr, QueryPlan, SelectorSpec, exemplar_selectors,
-};
+use pulsus_language::error::LanguageError;
+use pulsus_language::form::{self, Filter};
 
 use super::grid::Grid;
-use super::registry::{self, CostName, LABELS, Label, Named, Shown, named};
-use crate::catalogue::DateBasis;
-use crate::errors::CostError;
+use super::registry::{Amount, COST, Label, Value};
 
 /// What one statement answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
-    pub amount: &'static CostName,
+    pub amount: &'static Amount,
     /// The labels the statement groups by, in the registry's order, each
     /// once, the fixed texts left out.
     pub labels: Vec<&'static Label>,
-    pub filters: Vec<(&'static Label, MatchOp, String)>,
+    pub filters: Vec<Filter<Value>>,
     pub grid: Grid,
 }
 
 impl Question {
-    /// `parameters` are those of the request that are this language's.
-    pub fn new(
-        expr: &Expr,
-        plan: &QueryPlan,
-        parameters: &[(String, String)],
-    ) -> Result<Question, CostError> {
-        if let Some((name, _)) = parameters.first() {
-            return Err(CostError::Context(format!(
-                "{name} is not a parameter of this server"
-            )));
-        }
-        check_names(plan)?;
-        let not_available = || {
-            CostError::NotAvailable(
-                format!("{} is not available for cost names", first_other_step(expr)),
-                "; it answers sum_over_time of a cost name, and one sum, sum by or sum without \
-                 of it",
-            )
-        };
-        let (amount, selector, kept) = summed(plan).ok_or_else(not_available)?;
-        let filters = selector
-            .matchers
-            .iter()
-            .map(|matcher| {
-                Ok((
-                    of_filter(&matcher.key, amount)?,
-                    matcher.op,
-                    matcher.value.clone(),
-                ))
-            })
-            .collect::<Result<Vec<_>, CostError>>()?;
-        let (grouped, without) = match kept {
-            KeptLabels::Nothing => (&[][..], false),
-            KeptLabels::Only(names) => (names, false),
-            KeptLabels::AllBut(names) => (names, true),
-        };
-        for name in grouped {
-            check_grouping(name, without, amount)?;
-        }
-        let is_offered = |label: &Label| {
-            !without
-                || label.shown == Shown::Default
-                || filters.iter().any(|(filtered, ..)| *filtered == label)
-        };
-        let is_kept = |label: &&Label| {
-            label.shown == Shown::Always || (kept.keeps(label.name) && is_offered(label))
-        };
-        let of_lines = LABELS.iter().filter(|label| label.fixed(amount).is_none());
+    pub fn new(asked: &form::Asked<'_>) -> Result<Question, LanguageError> {
+        let form = form::read(asked, &COST)?;
+        let is_of_lines = |label: &&Label| label.value.fixed(form.amount).is_none();
         Ok(Question {
-            amount,
-            labels: of_lines.filter(is_kept).collect(),
-            filters,
-            grid: Grid::new(selector, &plan.params),
+            amount: form.amount,
+            labels: form.labels.into_iter().filter(is_of_lines).collect(),
+            filters: form.filters,
+            grid: Grid::new(form.selector, &asked.plan.params),
         })
     }
 }
 
-/// Every cost name of the query is known, can be answered, is read over a
-/// range, and is asked for one range if it goes by bills: the first of these
-/// that fails is the refusal.
-fn check_names(plan: &QueryPlan) -> Result<(), CostError> {
-    let asked: Vec<(&String, &SelectorSpec)> = plan
-        .selectors
-        .iter()
-        .filter_map(|selector| Some((selector.metric_name.as_ref()?, selector)))
-        .filter(|(name, _)| name.starts_with(registry::PREFIX))
-        .collect();
-    for (name, _) in &asked {
-        if named(name) == Named::Unknown {
-            return Err(CostError::UnknownName((*name).clone()));
-        }
-    }
-    for (name, _) in &asked {
-        if named(name) == Named::Later {
-            return Err(CostError::NotAvailable(
-                format!("{name} is not available"),
-                "",
-            ));
-        }
-    }
-    for (name, selector) in &asked {
-        if selector.range_ms.is_none() {
-            return Err(CostError::Context(format!(
-                "{name} is read over a range: sum_over_time({name}[$__range])"
-            )));
-        }
-    }
-    let of_bills = || {
-        let amounts = asked
-            .iter()
-            .filter_map(|(name, selector)| match named(name) {
-                Named::Cost(amount) => Some((amount, selector)),
-                _ => None,
-            });
-        amounts.filter(|(amount, _)| amount.dates == DateBasis::Bills)
-    };
-    if let Some((amount, _)) = of_bills().next()
-        && plan.params.step_ms > 0
-    {
-        return Err(CostError::NotAvailable(
-            format!("{} is not available in a chart", amount.name),
-            "; ask for one figure, or sum by (billing_month)",
-        ));
-    }
-    for (amount, selector) in of_bills() {
-        let moved = match selector {
-            _ if selector.offset_ms != 0 => "offset",
-            _ if selector.at_ms.is_some() => "@",
-            _ => continue,
-        };
-        return Err(CostError::NotAvailable(
-            format!("{moved} is not available for {}", amount.name),
-            "; the time range picks the bills",
-        ));
-    }
-    Ok(())
-}
-
-/// The amount, the selector and the labels kept of a plan that is answered:
-/// `sum_over_time` of a cost name, and at most one `sum` of it.
-fn summed(plan: &QueryPlan) -> Option<(&'static CostName, &SelectorSpec, KeptLabels<'_>)> {
-    let (summed, kept) = match &plan.root {
-        PlanExpr::Aggregate {
-            op: AggOp::Sum,
-            param: None,
-            expr,
-            grouping,
-            ..
-        } => (&**expr, KeptLabels::of(grouping.as_ref())),
-        root => (root, KeptLabels::AllBut(&[])),
-    };
-    let PlanExpr::OverTime {
-        func: OverTimeFn::Sum,
-        source: RangeSource::Selector(id),
-        ..
-    } = summed
-    else {
-        return None;
-    };
-    let selector = plan.selectors.iter().find(|selector| selector.id == *id)?;
-    let Named::Cost(amount) = named(selector.metric_name.as_ref()?) else {
-        return None;
-    };
-    selector
-        .name_matchers
-        .is_empty()
-        .then_some((amount, selector, kept))
-}
-
-fn of_filter(name: &str, amount: &CostName) -> Result<&'static Label, CostError> {
-    let label = registry::label(name).ok_or_else(|| CostError::UnknownLabel(name.to_owned()))?;
-    if label.is_date() {
-        let picked = match amount.dates {
-            DateBasis::Charges => "charges",
-            DateBasis::Bills => "bills",
-        };
-        return Err(CostError::Context(format!(
-            "the time range picks the {picked}; {name} cannot stand in a filter"
-        )));
-    }
-    Ok(label)
-}
-
-fn check_grouping(name: &str, without: bool, amount: &CostName) -> Result<(), CostError> {
-    let label = registry::label(name).ok_or_else(|| CostError::UnknownLabel(name.to_owned()))?;
-    if !label.can_group(amount) || (label.is_date() && without) {
-        return Err(CostError::NotAvailable(
-            format!("{name} is not available for grouping"),
-            "",
-        ));
-    }
-    match label.shown {
-        Shown::Always if without && label.is_currency() => {
-            Err(CostError::CurrencyMismatch(label.name))
-        }
-        Shown::Always if without => Err(CostError::UnitMismatch(label.name)),
-        _ => Ok(()),
-    }
-}
-
-/// How far an expression over a cost name has the form that is answered.
-enum Form {
-    Range,
-    SummedOverTime,
-    Summed,
-    /// The first step that it does not have.
-    Other(String),
-}
-
-/// The first step, from the first cost name outwards, that the form which is
-/// answered does not have.
-fn first_other_step(expr: &Expr) -> String {
-    match form_of(expr) {
-        Some(Form::Other(step)) => step,
-        _ => "a range without a function".to_owned(),
-    }
-}
-
-/// `None` for an expression without a cost name.
-fn form_of(expr: &Expr) -> Option<Form> {
-    let parts: Vec<&Expr> = match expr {
-        Expr::VectorSelector(_) | Expr::MatrixSelector(_) => return form_of_selector(expr),
-        Expr::Paren(parenthesised) => return form_of(&parenthesised.expr),
-        Expr::Aggregate(aggregate) => std::iter::once(&aggregate.expr)
-            .chain(&aggregate.param)
-            .map(|part| &**part)
-            .collect(),
-        Expr::Unary(unary) => vec![&unary.expr],
-        Expr::Binary(binary) => vec![&binary.lhs, &binary.rhs],
-        Expr::Subquery(subquery) => vec![&subquery.expr],
-        Expr::Call(call) => call.args.args.iter().map(|part| &**part).collect(),
-        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Extension(_) => Vec::new(),
-    };
-    let form = parts.into_iter().find_map(form_of)?;
-    let other = |step: &str| Form::Other(step.to_owned());
-    Some(match (form, expr) {
-        (Form::Other(step), _) => Form::Other(step),
-        (Form::Range, Expr::Call(call)) if call.func.name == "sum_over_time" => {
-            Form::SummedOverTime
-        }
-        (form, Expr::Aggregate(aggregate)) => match (aggregate.op.to_string().as_str(), form) {
-            ("sum", Form::SummedOverTime) => Form::Summed,
-            ("sum", Form::Summed) => other("a second sum"),
-            (operator, _) => other(operator),
-        },
-        (_, Expr::Call(call)) => other(call.func.name),
-        (_, Expr::Binary(binary)) => other(&binary.op.to_string()),
-        (_, Expr::Unary(_)) => other("-"),
-        _ => other("a subquery"),
-    })
-}
-
-fn form_of_selector(expr: &Expr) -> Option<Form> {
-    let selectors = exemplar_selectors(expr).ok()?;
-    let (name, name_matchers, _) = selectors.first()?;
-    name.as_ref()?.strip_prefix(registry::PREFIX)?;
-    Some(if name_matchers.is_empty() {
-        Form::Range
-    } else {
-        Form::Other("a second filter on __name__".to_owned())
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::query::testing::{DAY, DECEMBER, Times, planned};
+    use pulsus_model::MatchOp;
 
-    fn asked(query: &str, parameters: &[&str]) -> Result<Question, CostError> {
+    use super::*;
+    use crate::query::testing::{DAY, DECEMBER, Times, planned, to_ask};
+
+    fn asked(query: &str, parameters: &[&str]) -> Result<Question, LanguageError> {
         asked_at(Times::instant(DECEMBER), query, parameters)
     }
 
-    fn asked_at(times: Times, query: &str, parameters: &[&str]) -> Result<Question, CostError> {
+    fn asked_at(times: Times, query: &str, parameters: &[&str]) -> Result<Question, LanguageError> {
         let (expr, plan) = planned(query, times);
         let parameters: Vec<(String, String)> = parameters
             .iter()
             .map(|name| ((*name).to_owned(), "1".to_owned()))
             .collect();
-        Question::new(&expr, &plan, &parameters)
+        Question::new(&to_ask(&expr, &plan, &parameters))
     }
 
     const CURRENCIES: [&str; 2] = ["currency", "billing_currency"];
@@ -393,9 +158,10 @@ mod tests {
         for (query, name, labels, filters) in cases {
             let question = match asked(&query, &[]) {
                 Ok(question) => question,
-                Err(refused) => panic!("{query}: {}", refused.text()),
+                Err(refused) => panic!("{query}: {}", refused),
             };
-            assert_eq!(question.amount.name, name, "{query}");
+            let amount = COST.name(name).and_then(|name| name.here.as_ref());
+            assert_eq!(Some(question.amount), amount, "{query}");
             let of_question: Vec<&str> = question.labels.iter().map(|label| label.name).collect();
             // The month stands after the currencies.
             let (dates, others): (Vec<&str>, Vec<&str>) =
@@ -585,7 +351,7 @@ mod tests {
         .collect();
         let text_of = |query: &str, parameters: &[&str]| match asked(query, parameters) {
             Ok(question) => panic!("{query} is accepted: {question:?}"),
-            Err(refused) => refused.text(),
+            Err(refused) => refused.to_string(),
         };
         for (query, text) in &cases {
             assert_eq!(&text_of(query, &[]), text, "{query}");
@@ -596,16 +362,17 @@ mod tests {
             "sum_over_time(costql:invoice[1d])",
             "avg(sum_over_time(costql:invoice[1d] offset 1d))",
         ] {
-            let refused = asked_at(chart, query, &[]).map_err(|refused| refused.text());
+            let refused = asked_at(chart, query, &[]).map_err(|refused| refused.to_string());
             assert_eq!(
                 refused.err().as_deref(),
                 Some(
-                    "FUNCTION_NOT_AVAILABLE: costql:invoice is not available in a chart on this \
+                    "FUNCTION_NOT_AVAILABLE: costql:invoice is not available over time on this \
                      server yet; ask for one figure, or sum by (billing_month)"
                 )
             );
         }
-        let in_chart = asked_at(chart, "costql:invoice", &[]).map_err(|refused| refused.text());
+        let in_chart =
+            asked_at(chart, "costql:invoice", &[]).map_err(|refused| refused.to_string());
         assert_eq!(in_chart.err(), Some(without_range("costql:invoice")));
         for query in [SUMMED, "sum_over_time(costql:efective[1d])"] {
             assert_eq!(text_of(query, &["cost_fill_policy"]), PARAMETER);

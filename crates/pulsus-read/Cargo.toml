@@ -13,6 +13,8 @@ pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }
 # A cost name asked through PromQL: its statement and its answer.
 pulsus-costql = { path = "../pulsus-costql" }
+# What the languages that are asked through PromQL share.
+pulsus-language = { path = "../pulsus-language" }
 # `floor_to_activity_bucket`/`ACTIVITY_BUCKET_MS` (the writer/reader
 # shared bucket-floor identity, issue #26 precedent) plus `LabelSet`/
 # `Fingerprint`/`LabelMatcher`/`MatchOp` for the issue #30 label cache.

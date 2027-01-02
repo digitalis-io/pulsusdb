@@ -1703,7 +1703,7 @@ An info names the months, as `whole bills counted: 2026-10, 2026-11, 2026-12 (op
 | `sum by (service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: service is not a label of a cost name; these are: …` |
 | `costql:effective` without a range | `400` | `bad_data` | `INVALID_CONTEXT: costql:effective is read over a range: sum_over_time(costql:effective[$__range])` |
 | A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter`; of `costql:invoice`, `… picks the bills; …` |
-| `costql:invoice` on `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: costql:invoice is not available in a chart on this server yet; ask for one figure, or sum by (billing_month)` |
+| `costql:invoice` on `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: costql:invoice is not available over time on this server yet; ask for one figure, or sum by (billing_month)` |
 | `costql:invoice` with `offset` or `@` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: offset is not available for costql:invoice on this server yet; the time range picks the bills` |
 | A request parameter that begins with `cost_` | `400` | `bad_data` | `INVALID_CONTEXT: cost_fill_policy is not a parameter of this server` |
 | Another function, operator or aggregation: `topk(1, …)`, `… * 2` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: topk is not available for cost names on this server yet; …` |

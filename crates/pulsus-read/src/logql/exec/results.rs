@@ -167,7 +167,7 @@ pub struct ExactAnswer {
     /// Whether a range was asked for, and not one time.
     pub range: bool,
     /// As they are written: in the order of their labels.
-    pub series: Vec<pulsus_costql::query::Series>,
+    pub series: Vec<pulsus_language::answer::Series>,
     pub language: &'static crate::languages::Language,
     /// JSON: what the language's member of the response holds.
     pub facts: String,

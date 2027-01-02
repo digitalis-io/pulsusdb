@@ -38,7 +38,6 @@ use std::future::Future;
 
 use futures::future::{join, join_all};
 use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings, request_memory};
-use pulsus_costql::query::BillTables;
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, NativeHistogram, Tenant};
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{
@@ -72,6 +71,7 @@ use super::shape::{
     Reading, Shape, StagedNode, StagedNodes,
 };
 use super::stage::Stage;
+use crate::languages::{LanguageRequest, LanguageTables};
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::exec::{
     HistMatrixSeries, HistOrFloat, HistVectorSample, MatrixSeries, QueryResult, VectorSample,
@@ -715,10 +715,10 @@ pub struct MetricsEngine {
     lead: std::sync::atomic::AtomicBool,
     /// Issue #914: `(sql, note)` of a withheld statement no stage carries.
     notes: std::sync::Mutex<Vec<(String, String)>>,
-    /// Where the bills are; `None` answers that there are none.
-    pub(super) bills: Option<std::sync::Arc<BillTables>>,
-    /// What the request sent to a language that is asked through PromQL.
-    pub(super) wanted: crate::languages::Wanted,
+    /// Where a language that is asked through PromQL reads.
+    pub(super) language_tables: std::sync::Arc<LanguageTables>,
+    /// What the request has for it.
+    pub(super) sent_to_language: LanguageRequest,
 }
 
 pub use super::explain::{MEMORY_ENTRY, STOPPED_ENTRY};
@@ -877,19 +877,18 @@ impl MetricsEngine {
             access: super::labels::Access::Serve,
             lead: std::sync::atomic::AtomicBool::new(false),
             notes: std::sync::Mutex::new(Vec::new()),
-            bills: None,
-            wanted: crate::languages::Wanted::default(),
+            language_tables: std::sync::Arc::default(),
+            sent_to_language: LanguageRequest::default(),
         }
     }
 
-    pub fn with_bill_tables(mut self, bills: BillTables) -> Self {
-        self.bills = Some(std::sync::Arc::new(bills));
+    pub fn with_language_tables(mut self, tables: LanguageTables) -> Self {
+        self.language_tables = std::sync::Arc::new(tables);
         self
     }
 
-    /// What the request asks of a language that is asked through PromQL.
-    pub fn with_language_request(mut self, wanted: crate::languages::Wanted) -> Self {
-        self.wanted = wanted;
+    pub fn with_language_request(mut self, sent: LanguageRequest) -> Self {
+        self.sent_to_language = sent;
         self
     }
 
@@ -4250,8 +4249,9 @@ pub(super) enum ReadShape {
     Series,
     /// An exemplar statement: `exemplar_settings`.
     Exemplar(ExemplarStatement),
-    /// The lines of bills: a row that is missing would make a sum smaller.
-    Lines { most_rows_read: u64 },
+    /// What a language adds up exactly, as the lines of bills: a row that is
+    /// missing would make a sum smaller.
+    Lines { most_rows_read: Option<u64> },
 }
 
 /// Issue #989 step 9c: what a read is sent with, all but what is the same for
@@ -4368,9 +4368,13 @@ impl MetricsEngine {
             ),
             // A shard that is away, or whose servers all lag, is an error.
             ReadShape::Lines { most_rows_read } => {
-                metrics_read_settings(config.read_max_memory_bytes, false, lag_guard_secs)
-                    .set("fallback_to_stale_replicas_for_distributed_queries", 0u64)
-                    .set("max_rows_to_read", most_rows_read)
+                let settings =
+                    metrics_read_settings(config.read_max_memory_bytes, false, lag_guard_secs)
+                        .set("fallback_to_stale_replicas_for_distributed_queries", 0u64);
+                match most_rows_read {
+                    Some(most) => settings.set("max_rows_to_read", most),
+                    None => settings,
+                }
             }
             ReadShape::Series => series_read_settings(
                 config.read_max_memory_bytes,
@@ -10072,8 +10076,9 @@ mod limits_tests {
 
     /// `MetricsEngine`'s size on the base (5395d7e3's product code, 96a4aea1)
     /// and on step 5.1's head (a8c56fd9): 752 bytes on both. Since then the
-    /// bill tables' pointer and what is asked of a language: 48 bytes.
-    const ENGINE_BYTES: usize = 800;
+    /// languages' tables, a pointer, and what a request has for a language:
+    /// 56 bytes.
+    const ENGINE_BYTES: usize = 808;
 
     /// **T5-9**: the view adds nothing to the engine, which is built per
     /// request.
@@ -10471,7 +10476,9 @@ pub(in crate::metrics) mod read_settings_tests {
         let mut engine = engine(true).await;
         engine.config.max_replica_delay_secs = 7;
         let list = engine.sent_settings(ReadSettings {
-            shape: ReadShape::Lines { most_rows_read: 5 },
+            shape: ReadShape::Lines {
+                most_rows_read: Some(5),
+            },
             lag_guard: true,
             grid_functions: false,
             groups: false,
@@ -10873,6 +10880,7 @@ pub(super) mod verdict_tests {
                     .chain(head.rfind("\n    pub fn "))
                     .chain(head.rfind("\n    pub async fn "))
                     .chain(head.rfind("\n    pub(super) async fn "))
+                    .chain(head.rfind("\n    pub(crate) async fn "))
                     .chain(head.rfind("\n    pub(super) fn "))
                     .chain(head.rfind("\nfn "))
                     .chain(head.rfind("\nasync fn "))
@@ -11225,7 +11233,7 @@ pub(super) mod verdict_tests {
                 "shape: ReadShape::",
                 &["settings"][..],
             ),
-            ("language", language, "self.outgoing(", &["read_language"]),
+            ("language", language, "self.engine.outgoing(", &["each"]),
             ("language", language, "sent_settings(", &[]),
             ("language", language, ".set(", &[]),
             // The parameters are added to the list where it is made.

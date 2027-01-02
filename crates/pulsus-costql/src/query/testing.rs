@@ -1,11 +1,12 @@
 //! Queries as a request's handler has them, for the tests of this folder.
 
+use pulsus_language::form::Asked;
 use pulsus_promql::QueryPlan;
 use pulsus_promql::parser::Expr;
 use pulsus_promql::plan::{DEFAULT_LOOKBACK_MS, PlanParams};
 
+use super::BillTables;
 use super::bills::BillRow;
-use super::{Asking, BillTables};
 use crate::coverage::ReportedRow;
 use crate::coverage::testing::{BY_DAY, day, source};
 
@@ -55,11 +56,18 @@ pub fn single() -> BillTables {
 }
 
 /// Asked on 10 December 2026, 12:00.
-pub fn asking(tables: &BillTables) -> Asking<'_> {
-    Asking {
+pub fn to_ask<'a>(
+    expr: &'a Expr,
+    plan: &'a QueryPlan,
+    parameters: &'a [(String, String)],
+) -> Asked<'a> {
+    Asked {
+        expr,
+        plan,
+        parameters,
         tenant: "t1",
-        tables,
-        asked_at: 1_796_904_000,
+        now_ms: DECEMBER + 9 * DAY + DAY / 2,
+        most_series: None,
     }
 }
 

@@ -3,11 +3,12 @@
 
 use clickhouse::Row;
 use pulsus_delivery::fields::Refusal;
+use pulsus_language::error::LanguageError;
+use pulsus_language::matches::ValueTest;
 use pulsus_model::MatchOp;
-use pulsus_re2::{compile_user_regex_anchored, re2_pattern_to_rust};
 use serde::{Deserialize, Serialize};
 
-use crate::errors::CostError;
+use crate::errors::not_readable;
 use crate::part::line::{date, days_to};
 use crate::source::{Granularity, Manifest, Registration};
 
@@ -270,14 +271,13 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn of(row: &ReportedRow) -> Result<Source, CostError> {
+    pub fn of(row: &ReportedRow) -> Result<Source, LanguageError> {
         // Only a body that passed is stored.
-        let not_readable = |_: Refusal| CostError::NotReadable;
-        let registration =
-            Registration::parse(row.registration.as_bytes()).map_err(not_readable)?;
+        let not_read = |_: Refusal| not_readable();
+        let registration = Registration::parse(row.registration.as_bytes()).map_err(not_read)?;
         let manifest = match row.manifest.as_str() {
             "" => None,
-            content => Some(Manifest::parse(content.as_bytes()).map_err(not_readable)?),
+            content => Some(Manifest::parse(content.as_bytes()).map_err(not_read)?),
         };
         let manifest = manifest.as_ref();
         Ok(Source {
@@ -329,25 +329,6 @@ fn can_be_in(source: &Source, account: Option<&str>, provider: Option<Provider<'
 /// A filter on a label that tells of a source.
 pub type SourceFilter<'a> = (Tells, MatchOp, &'a str);
 
-/// Whether a value passes a filter.
-fn test_of(operator: MatchOp, wanted: &str) -> Box<dyn Fn(&str) -> bool> {
-    let text = wanted.to_owned();
-    match operator {
-        MatchOp::Eq => Box::new(move |value| value == text),
-        MatchOp::Neq => Box::new(move |value| value != text),
-        MatchOp::Re | MatchOp::Nre => {
-            match compile_user_regex_anchored(&re2_pattern_to_rust(wanted)) {
-                Ok(pattern) => {
-                    let has_to_match = operator == MatchOp::Re;
-                    Box::new(move |value| pattern.is_match(value) == has_to_match)
-                }
-                // One that is not read here leaves nothing out.
-                Err(_) => Box::new(|_| true),
-            }
-        }
-    }
-}
-
 /// The sources that can be in a query's answer.
 #[derive(Debug)]
 pub struct InScope {
@@ -388,13 +369,16 @@ impl InScope {
         filters: &[SourceFilter<'_>],
         labels: &[Option<Tells>],
     ) -> InScope {
-        let tests: Vec<(Tells, _)> = filters
+        // A pattern that is not read here leaves nothing out.
+        let tests: Vec<(Tells, ValueTest)> = filters
             .iter()
-            .map(|(tells, operator, wanted)| (*tells, test_of(*operator, wanted)))
+            .filter_map(|(tells, operator, wanted)| {
+                Some((*tells, ValueTest::new(*operator, wanted).ok()?))
+            })
             .collect();
         let keep = |values: &mut Vec<String>, told: Tells| {
             let of_it = tests.iter().filter(|(tells, _)| *tells == told);
-            values.retain(|value| of_it.clone().all(|(_, passes)| passes(value)));
+            values.retain(|value| of_it.clone().all(|(_, test)| test.passes(Some(value))));
             values.sort_unstable();
             !values.is_empty()
         };

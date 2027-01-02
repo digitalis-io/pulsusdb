@@ -7,7 +7,7 @@ use serde::{Serialize, Serializer};
 
 use super::bills::{BillState, Lack, Picked};
 use super::grid::{Grid, Reason, Window};
-use super::registry::CostName;
+use super::registry::Amount;
 use crate::catalogue::date_time;
 use crate::coverage::{Limits, Source, Standing};
 
@@ -115,7 +115,7 @@ pub struct Notes {
 pub fn notes(
     sources: &[Source],
     grid: &Grid,
-    amount: &CostName,
+    amount: &Amount,
     found: &[Found<'_>],
     all: Option<Limits>,
 ) -> Notes {
@@ -340,7 +340,7 @@ fn completeness(source: &Source) -> Completeness<'_> {
 fn warnings(
     sources: &[Source],
     grid: &Grid,
-    amount: &CostName,
+    amount: &Amount,
     unknown: &[Unknown<'_>],
 ) -> Vec<String> {
     let coarser = sources
@@ -472,7 +472,7 @@ fn accounts(accounts: &[String]) -> Option<String> {
 }
 
 /// How many series lack a point because a line lacks the amount.
-fn lacking(amount: &CostName, unknown: &[Unknown<'_>]) -> Option<String> {
+fn lacking(amount: &Amount, unknown: &[Unknown<'_>]) -> Option<String> {
     let times = || {
         let lacking = unknown.iter();
         let lacking = lacking.filter(|entry| entry.reason == Reason::BasisUnavailable);
@@ -495,7 +495,7 @@ mod tests {
     use crate::coverage::ReportedRow;
     use crate::coverage::testing::{complete, day, four_sources, source};
     use crate::query::bills::{BillRow, Range};
-    use crate::query::registry::NAMES;
+    use crate::query::registry::COST;
     use crate::query::testing::{
         DAY, DECEMBER, OCTOBER, OF_GOOGLE, OF_MONTHS, Times, bill, planned, their_bills,
         two_sources,
@@ -511,9 +511,9 @@ mod tests {
         Grid::new(&plan.selectors[0], &plan.params)
     }
 
-    fn amount(name: &str) -> &'static CostName {
-        let mut names = NAMES.iter();
-        names.find(|cost| cost.name == name).expect("it is a name")
+    fn amount(name: &str) -> &'static Amount {
+        let name = COST.name(name).expect("it is a cost name");
+        name.here.as_ref().expect("it is answered")
     }
 
     const OF_A: Limits = Limits {

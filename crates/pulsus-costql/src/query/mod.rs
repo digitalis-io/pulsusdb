@@ -29,35 +29,19 @@ use notes::{Found, Notes};
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_delivery::errors::UNKNOWN_TABLE;
 use pulsus_delivery::kind::DataKind;
-use pulsus_promql::QueryPlan;
-use pulsus_promql::parser::Expr;
+use pulsus_language::answer::{Answer, Series};
+use pulsus_language::error::{LanguageError, is_not_readable};
+use pulsus_language::form;
+use pulsus_language::statement::Statement;
 use question::Question;
-use render::Statement;
 
 use crate::catalogue::DateBasis;
 use crate::coverage::{InScope, Limits, ReportedRow, Side, Source, SourceFilter, Tells};
-use crate::errors::CostError;
+use crate::errors::{not_built, not_readable, overflow, too_many_rows, too_many_series};
 use crate::kind::CostQl;
 
 /// ClickHouse's error of `max_rows_to_read`.
 const TOO_MANY_ROWS: i32 = 158;
-
-/// ClickHouse's errors when a server of a shard lags, cannot be reached, or
-/// goes away during the read.
-const NOT_READABLE: [i32; 12] = [
-    32,  // ATTEMPT_TO_READ_AFTER_EOF
-    95,  // CANNOT_READ_FROM_SOCKET
-    96,  // CANNOT_WRITE_TO_SOCKET
-    198, // DNS_ERROR
-    209, // SOCKET_TIMEOUT
-    210, // NETWORK_ERROR
-    265, // NO_AVAILABLE_REPLICA
-    279, // ALL_CONNECTION_TRIES_FAILED
-    297, // SHARD_HAS_NO_CONNECTIONS
-    369, // ALL_REPLICAS_ARE_STALE
-    519, // NO_REMOTE_SHARD_AVAILABLE
-    904, // TOO_MANY_UNAVAILABLE_SHARDS
-];
 
 /// Where the bills are, and how much a query may take.
 #[derive(Debug, Clone)]
@@ -95,11 +79,11 @@ impl BillTables {
 
     /// What an error of ClickHouse means for any statement of a query; `None`
     /// for one that every query is answered alike.
-    pub fn refusal(&self, code: i32) -> Option<CostError> {
+    pub fn refusal(&self, code: i32) -> Option<LanguageError> {
         match code {
-            UNKNOWN_TABLE => Some(CostError::NotBuilt),
-            TOO_MANY_ROWS => Some(CostError::TooManyRows(self.most_rows_read)),
-            _ if NOT_READABLE.contains(&code) => Some(CostError::NotReadable),
+            UNKNOWN_TABLE => Some(not_built()),
+            TOO_MANY_ROWS => Some(too_many_rows(self.most_rows_read)),
+            _ if is_not_readable(code) => Some(not_readable()),
             _ => None,
         }
     }
@@ -158,42 +142,19 @@ struct TakenSeries {
     first_lacking: Option<u64>,
 }
 
-/// A series of an answer: its labels by name, in their order, and its points, each a time in
-/// Unix milliseconds and an amount as it is printed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Series {
-    pub labels: Vec<(String, String)>,
-    pub points: Vec<(i64, String)>,
-}
-
-/// What a query is answered.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Answer {
-    /// In the order of their labels.
-    pub series: Vec<Series>,
-    /// JSON: what the language's member of the response holds.
-    pub facts: String,
-    /// What the response says beside the series.
-    pub warnings: Vec<String>,
-    pub infos: Vec<String>,
-    /// Whether `limit` has left series out.
-    pub cut: bool,
-}
-
-/// The plan of a query with a cost name, and the parameters of its request
-/// that are CostQL's, as a question or a refusal.
-pub fn compile(
-    expr: &Expr,
-    plan: &QueryPlan,
-    parameters: &[(String, String)],
-    asking: &Asking<'_>,
-) -> Result<Asked, CostError> {
-    let question = Question::new(expr, plan, parameters)?;
+/// A question about a cost name, or why it is refused.
+pub fn compile(asked: &form::Asked<'_>, tables: &BillTables) -> Result<Asked, LanguageError> {
+    let question = Question::new(asked)?;
+    let asking = Asking {
+        tenant: asked.tenant,
+        tables,
+        asked_at: asked.now_ms.div_euclid(1_000),
+    };
     Ok(Asked {
-        sources: render::sources(&question, asking),
+        sources: render::sources(&question, &asking),
         question,
-        tenant: asking.tenant.to_owned(),
-        tables: asking.tables.clone(),
+        tenant: asked.tenant.to_owned(),
+        tables: tables.clone(),
         asked_at: asking.asked_at,
     })
 }
@@ -205,15 +166,21 @@ impl Asked {
     }
 
     /// What follows from the rows of [`Asked::sources`].
-    pub fn after_sources(self, rows: Vec<ReportedRow>) -> Result<Next, CostError> {
+    pub fn after_sources(self, rows: Vec<ReportedRow>) -> Result<Next, LanguageError> {
         let sources = rows.iter().map(Source::of).collect::<Result<Vec<_>, _>>()?;
         let question = &self.question;
         let filters: Vec<SourceFilter<'_>> = question
             .filters
             .iter()
-            .filter_map(|(label, operator, value)| Some((label.tells?, *operator, &value[..])))
+            .filter_map(|(label, operator, value)| {
+                Some((label.value.tells?, *operator, &value[..]))
+            })
             .collect();
-        let labels: Vec<Option<Tells>> = question.labels.iter().map(|label| label.tells).collect();
+        let labels: Vec<Option<Tells>> = question
+            .labels
+            .iter()
+            .map(|label| label.value.tells)
+            .collect();
         let in_scope = InScope::new(sources, &filters, &labels);
         let epoch = rows.iter().map(|row| row.last_epoch).max();
         let epoch = epoch.unwrap_or_default();
@@ -301,7 +268,7 @@ impl BillsQuestion {
 
     /// The question over the bills that count among `rows`, those of
     /// [`BillsQuestion::statement`].
-    pub fn compiled(self, rows: Vec<BillRow>) -> Result<Compiled, CostError> {
+    pub fn compiled(self, rows: Vec<BillRow>) -> Result<Compiled, LanguageError> {
         let BillsQuestion {
             asked,
             in_scope,
@@ -339,9 +306,9 @@ impl Compiled {
         labels: Vec<String>,
         points: Vec<(u64, String)>,
         first_lacking: Option<u64>,
-    ) -> Result<u64, CostError> {
+    ) -> Result<u64, LanguageError> {
         if self.taken.len() as u64 >= self.most_series {
-            return Err(CostError::TooManySeries(self.most_series));
+            return Err(too_many_series(self.most_series));
         }
         // A bill counts as a whole, or as far as it has come.
         let limits = match self.picked {
@@ -352,7 +319,7 @@ impl Compiled {
             .into_iter()
             .map(|(number, amount)| Some((number, money::units(&amount)?)))
             .collect::<Option<Vec<_>>>()
-            .ok_or(CostError::Overflow)?;
+            .ok_or_else(overflow)?;
         let of_each = self.question.grid.stamps.of_each_window();
         let count = (points.len() as u64).saturating_mul(of_each);
         self.taken.push(TakenSeries {
@@ -434,7 +401,7 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
     } = taken;
     let of_lines = || question.labels.iter().zip(&labels);
     let currency = of_lines()
-        .find(|(label, _)| label.is_currency())
+        .find(|(label, _)| registry::is_currency(label))
         .map_or("", |(_, value)| value);
     let stamps = &question.grid.stamps;
     points.sort_unstable_by_key(|(number, _)| *number);
@@ -448,7 +415,7 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
         });
     let fixed = registry::LABELS
         .iter()
-        .filter_map(|label| Some((label, label.fixed(question.amount)?)));
+        .filter_map(|label| Some((label, label.value.fixed(question.amount)?)));
     let mut shown: Vec<(String, String)> = of_lines()
         .map(|(label, value)| (*label, value.as_str()))
         .chain(fixed)
@@ -469,8 +436,8 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
 #[cfg(test)]
 mod tests {
     use super::testing::{
-        DAY, DECEMBER, OF_GOOGLE, OF_MONTHS, Times, as_they_came, asking, bill, planned, single,
-        their_bills, two_sources,
+        DAY, DECEMBER, OF_GOOGLE, OF_MONTHS, Times, as_they_came, bill, planned, single,
+        their_bills, to_ask, two_sources,
     };
     use super::*;
     use crate::coverage::testing::{complete, day, four_sources};
@@ -481,7 +448,7 @@ mod tests {
             most_series,
             ..single()
         };
-        compile(&expr, &plan, &[], &asking(&tables)).expect("it is accepted")
+        compile(&to_ask(&expr, &plan, &[]), &tables).expect("it is accepted")
     }
 
     /// What follows on `rows` for a name that goes by the charges' dates.
@@ -510,7 +477,7 @@ mod tests {
         let points = with_amount.map(|(number, amount)| (number, amount.to_owned()));
         compiled
             .take(labels, points.collect(), first_lacking)
-            .map_err(|refused| refused.text())
+            .map_err(|refused| refused.to_string())
     }
 
     fn series(labels: &[(&str, &str)], points: &[(i64, &str)]) -> Series {
@@ -616,7 +583,7 @@ mod tests {
     #[test]
     fn what_an_error_of_the_database_means() {
         let tables = single();
-        let text = |code| tables.refusal(code).map(|refused| refused.text());
+        let text = |code| tables.refusal(code).map(|refused| refused.to_string());
         assert_eq!(
             [60, 158, 369, 241].map(text),
             [

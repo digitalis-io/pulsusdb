@@ -15,6 +15,7 @@ use pulsus_clickhouse::{
 use pulsus_config::Config;
 use pulsus_costql::part::encode::LINE_TABLE;
 use pulsus_costql::query::BillTables;
+use pulsus_read::languages::LanguageTables;
 use pulsus_read::{EngineConfig, LabelCache, LabelCacheConfig, MetricsConfig, TraceReadConfig};
 use pulsus_schema::{NameCatalogue, SchemaError};
 use pulsus_write::{MetricWriterTables, ProfileWriterTables, TraceWriterTables, WriterTables};
@@ -429,8 +430,15 @@ pub(crate) fn metrics_config_from(config: &Config) -> MetricsConfig {
     }
 }
 
+/// Where the languages that are asked through PromQL read.
+pub(crate) fn language_tables_from(config: &Config) -> LanguageTables {
+    LanguageTables {
+        cost: Some(bill_tables_from(config)),
+    }
+}
+
 /// Where the bills are that a cost query reads, and how much it may take.
-pub(crate) fn bill_tables_from(config: &Config) -> BillTables {
+fn bill_tables_from(config: &Config) -> BillTables {
     let dist = match config.cluster {
         Some(_) => config.dist_suffix.as_str(),
         None => "",

@@ -1,15 +1,20 @@
 //! The languages that are asked through PromQL. Every query is planned by
 //! PromQL's planner; one whose finished plan reads a name of a language here
-//! is answered by that language's `compile`.
+//! is answered by that language's `answer`.
 
-use pulsus_costql::errors::CostError;
-use pulsus_costql::query::{Asked, Asking};
+use futures::future::BoxFuture;
+use pulsus_costql::query::BillTables;
+use pulsus_language::answer::Answer;
+use pulsus_language::form::Asked;
 use pulsus_promql::QueryPlan;
-use pulsus_promql::parser::Expr;
 
-/// The plan and the parameters sent, as a question or a refusal.
-pub type Compile =
-    fn(&Expr, &QueryPlan, &[(String, String)], &Asking<'_>) -> Result<Asked, CostError>;
+use crate::logql::error::ReadError;
+pub use crate::metrics::language::Reading;
+use crate::metrics::language::answer_cost;
+
+/// Answers a question, or says why it is refused.
+pub type AnswerIt =
+    for<'a> fn(&'a Reading<'a>, &'a Asked<'a>) -> BoxFuture<'a, Result<Answer, ReadError>>;
 
 /// A language that is asked through PromQL: the one place its names, its
 /// parameters and its response member are told.
@@ -18,23 +23,34 @@ pub struct Language {
     pub prefix: &'static str,
     /// How its request parameters begin.
     pub parameters: &'static str,
-    /// Its member of the response, and the stage of its costs in `explain`.
+    /// Its member of the response.
     pub member: &'static str,
-    /// The stage before it: how far the sources have reported.
-    pub sources: &'static str,
-    /// The stage between them, of a query for whole bills: which there are.
-    pub bills: &'static str,
-    pub compile: Compile,
+    pub answer: AnswerIt,
 }
 
 pub static LANGUAGES: &[Language] = &[Language {
-    prefix: pulsus_costql::query::registry::PREFIX,
+    prefix: pulsus_costql::query::registry::COST.prefix,
     parameters: "cost_",
     member: "cost",
-    sources: "cost_sources",
-    bills: "cost_bills",
-    compile: pulsus_costql::query::compile,
+    answer: |reading, asked| Box::pin(answer_cost(reading, asked)),
 }];
+
+/// Where each language's tables are; `None` answers that there are none.
+#[derive(Debug, Clone, Default)]
+pub struct LanguageTables {
+    pub cost: Option<BillTables>,
+}
+
+/// What a request has for a language, beside its query and its times.
+#[derive(Debug, Clone, Default)]
+pub struct LanguageRequest {
+    /// Those that [`parameters`] finds.
+    pub parameters: Vec<(String, String)>,
+    /// `limit`: how many series the answer may have.
+    pub most_series: Option<usize>,
+    /// When the request came, in Unix milliseconds.
+    pub now_ms: i64,
+}
 
 impl PartialEq for Language {
     fn eq(&self, other: &Language) -> bool {
@@ -46,15 +62,6 @@ impl std::fmt::Debug for Language {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Language").field(&self.prefix).finish()
     }
-}
-
-/// What a request asks of a language beside the query.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Wanted {
-    /// Those that [`parameters`] finds.
-    pub parameters: Vec<(String, String)>,
-    /// `limit`: how many series the answer may have.
-    pub most_series: Option<usize>,
 }
 
 /// The language of a name that begins with a prefix.

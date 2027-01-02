@@ -80,6 +80,7 @@ pulsusdb/
 │   ├── pulsus-traceql/        # TraceQL lexer, parser and validator
 │   ├── pulsus-catalogue/      # small tables whose every row is written once: the claim, and when two bodies are the same
 │   ├── pulsus-delivery/       # how data is registered, sent in parts, checked and published, whatever it is
+│   ├── pulsus-language/       # what the languages asked through PromQL share: names, labels, refusals, filters, statements
 │   ├── pulsus-costql/         # CostQL: FOCUS columns, bills, what a bill decides of its delivery, and what a cost name asked through PromQL reads
 │   ├── pulsus-carbonql/       # CarbonQL's storage side: a row of emissions, its kilograms, and what emissions decide of their delivery
 │   └── pulsus-ruler/          # rule storage, evaluation loop, write-back

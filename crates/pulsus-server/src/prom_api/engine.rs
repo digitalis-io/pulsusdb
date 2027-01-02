@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use pulsus_clickhouse::{Attempt, ChClient, ChError, ChPool, run_read_request};
 use pulsus_config::Config;
+use pulsus_read::languages::LanguageRequest;
 use pulsus_read::{LabelCache, MetricsEngine, ReadError};
 
 use crate::app::AppState;
@@ -61,7 +62,7 @@ async fn engine_for(
     )
     .map(crate::request_id::tag)
     .map_err(|_| ApiError::Unavailable)?
-    .with_language_request(options.wanted);
+    .with_language_request(options.language_request);
     let engine = match options.lookback_ms {
         Some(ms) => engine.with_lookback_ms(ms),
         None => engine,
@@ -91,8 +92,8 @@ pub(super) struct EngineOptions {
     /// Issue #914: `X-Pulsus-Explain: only`: the engine withholds every
     /// statement and reads the label cache without registering anything.
     pub(super) explain_only: bool,
-    /// What the request asks of a language that is asked through PromQL.
-    pub(super) wanted: pulsus_read::languages::Wanted,
+    /// What the request has for a language that is asked through PromQL.
+    pub(super) language_request: LanguageRequest,
 }
 
 impl From<Option<i64>> for EngineOptions {
@@ -103,7 +104,7 @@ impl From<Option<i64>> for EngineOptions {
             recent: false,
             expiry_ms: None,
             explain_only: false,
-            wanted: pulsus_read::languages::Wanted::default(),
+            language_request: LanguageRequest::default(),
         }
     }
 }
@@ -132,7 +133,7 @@ fn metrics_engine(
     let engine = MetricsEngine::new(client, label_cache, chconfig::metrics_config_from(config))
         .with_eval_gate(eval_gate)
         .with_rollup_levels(rollup_levels)
-        .with_bill_tables(chconfig::bill_tables_from(config));
+        .with_language_tables(chconfig::language_tables_from(config));
     Ok(if explain_only {
         engine.explain_only()
     } else {

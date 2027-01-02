@@ -1,21 +1,15 @@
 //! A question's statements: their text and their parameters.
 
+use pulsus_language::statement::Statement;
 use pulsus_model::MatchOp;
 
 use super::bills::Picked;
 use super::question::Question;
-use super::registry::{CostName, Label, Source, telling};
+use super::registry::{Amount, Label, Source, telling};
 use super::{Asking, BillTables};
 use crate::catalogue::{DateBasis, Span, bills_reported, published_batches, sources_reported};
 use crate::coverage::{Levels, Side, Tells};
 use crate::focus::Dataset;
-
-/// What is sent: no value that came with a request stands in `sql`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Statement {
-    pub sql: String,
-    pub parameters: Vec<(String, String)>,
-}
 
 const COST_POINTS: &str = "\
 WITH {is_reported} AS is_reported
@@ -37,7 +31,7 @@ LIMIT {series_limit:UInt64}";
 /// How far each source of the tenant has reported.
 pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
     let accounts = conditions(question, " AND ", |label| {
-        (label.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
+        (label.value.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
     });
     let is_pattern = |operator: MatchOp| matches!(operator, MatchOp::Re | MatchOp::Nre);
     let filters = question.filters.iter().enumerate();
@@ -53,7 +47,7 @@ pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
         &patterns,
     );
     let sent = values_sent(question, |label, operator| {
-        label.tells == Some(Tells::Accounts) || is_pattern(operator)
+        label.value.tells == Some(Tells::Accounts) || is_pattern(operator)
     });
     Statement {
         sql: statement.sql,
@@ -100,7 +94,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
     // The rows of a series have its labels alone.
     let in_labels = |tells: Tells| {
         let mut labels = question.labels.iter();
-        let at = labels.position(|label| label.tells == Some(tells));
+        let at = labels.position(|label| label.value.tells == Some(tells));
         format!("labels[{}]", at.map_or(0, |at| at + 1))
     };
     let (from, mut of_windows) = level_of("reported_from", &reported.windows_from, in_labels);
@@ -204,7 +198,9 @@ pub fn bill_points(
     let list = |values: Vec<String>| format!("[{}]", values.join(","));
     let times = periods.iter();
     let times = times.map(|period| format!("({},{})", period.from, period.until));
-    let has_month = labels.iter().any(|label| label.source == Source::BillMonth);
+    let has_month = labels
+        .iter()
+        .any(|label| label.value.source == Source::BillMonth);
     let months = has_month.then(|| {
         let months = periods.iter().map(|period| format!("'{}'", period.month()));
         ("months", list(months.collect()))
@@ -271,7 +267,7 @@ fn values_sent(
 
 /// One side of the figures' limits, as a condition and its parameters;
 /// nothing where no figure differs from another.
-fn bounds(side: Side, levels: &Levels<u32>, amount: &CostName) -> (String, Vec<(String, String)>) {
+fn bounds(side: Side, levels: &Levels<u32>, amount: &Amount) -> (String, Vec<(String, String)>) {
     let (name, compared) = match side {
         Side::Start => ("from", ">="),
         Side::Cutoff => ("until", "<"),
@@ -336,14 +332,14 @@ fn quoted(key: &[String]) -> String {
 }
 
 /// A label's value in the statement: the empty text where a line has none.
-fn expression(label: &Label, amount: &CostName) -> String {
-    match label.source {
+fn expression(label: &Label, amount: &Amount) -> String {
+    match label.value.source {
         Source::Column(column) => format!("ifNull({column}, '')"),
         Source::BillMonth => format!(
             "transform({PERIOD}, {{periods:Array(Tuple(UInt32, UInt32))}}, \
              {{months:Array(String)}}, '')"
         ),
-        _ => format!("'{}'", label.fixed(amount).unwrap_or_default()),
+        _ => format!("'{}'", label.value.fixed(amount).unwrap_or_default()),
     }
 }
 
@@ -364,7 +360,7 @@ mod tests {
     use crate::coverage::ReportedRow;
     use crate::coverage::testing::{complete, day, four_sources};
     use crate::query::testing::{
-        DAY, DECEMBER, Times, as_they_came, asking, planned, single, their_bills, two_sources,
+        DAY, DECEMBER, Times, as_they_came, planned, single, their_bills, to_ask, two_sources,
     };
     use crate::query::{Asked, BillTables, Next, compile};
 
@@ -373,7 +369,7 @@ mod tests {
 
     fn asked(query: &str, times: Times, tables: &BillTables) -> Asked {
         let (expr, plan) = planned(query, times);
-        compile(&expr, &plan, &[], &asking(tables)).expect("it is accepted")
+        compile(&to_ask(&expr, &plan, &[]), tables).expect("it is accepted")
     }
 
     /// The second statement.

@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 
 use pulsus_model::Tenant;
 use pulsus_promql::parser::Expr;
+use pulsus_read::languages::LanguageRequest;
 use pulsus_read::metrics::WholeRequest;
 use pulsus_read::metrics::read_cache;
 use pulsus_read::{Access, DataWindow, DiscoveryFilter, MetricQueryParams, MetricsEngine};
@@ -377,8 +378,8 @@ struct ResponseOptions {
     explain: ExplainMode,
     limit: Option<usize>,
     stats_requested: bool,
-    /// What is sent to a language that is asked through PromQL.
-    wanted: pulsus_read::languages::Wanted,
+    /// What there is for a language that is asked through PromQL.
+    language_request: LanguageRequest,
 }
 
 /// The parameters `query` and `query_range` share beyond their range
@@ -398,9 +399,10 @@ fn query_options(
             explain: crate::middleware::explain_mode(headers),
             limit,
             stats_requested: params::nonempty(pairs, "stats").is_some(),
-            wanted: pulsus_read::languages::Wanted {
+            language_request: LanguageRequest {
                 parameters: pulsus_read::languages::parameters(pairs, query),
                 most_series: limit,
+                now_ms: params::now_ms(),
             },
         },
     ))
@@ -440,7 +442,7 @@ async fn run_query(
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
-        wanted: opts.wanted,
+        language_request: opts.language_request,
     };
     // Issue #68 (M6-05): a sort-rooted INSTANT query's wire order is the
     // evaluator's own (that ordering is the function's whole point);
@@ -627,7 +629,7 @@ async fn run_explain_only(
         recent: false,
         expiry_ms: Some(expiry_ms),
         explain_only: true,
-        wanted: opts.wanted,
+        language_request: opts.language_request,
     };
     let stats = opts.stats_requested;
     let cache = state.read_cache.get().cloned().filter(|_| range);
@@ -746,7 +748,7 @@ async fn run_range_query(
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
-        wanted: opts.wanted,
+        language_request: opts.language_request,
     };
     let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
@@ -1425,8 +1427,10 @@ mod tests {
     /// every range parameter every handler might want. Extra parameters
     /// are ignored by `params::get`, so one string drives all 17 pairs.
     fn every_param(expr: &str) -> String {
-        let e = urlencode(expr);
-        format!("query={e}&match%5B%5D={e}&start=1700000000&end=1700000060&step=10&time=1700000000")
+        let encoded = urlencode(expr);
+        format!(
+            "query={encoded}&match%5B%5D={encoded}&start=1700000000&end=1700000060&step=10&time=1700000000"
+        )
     }
 
     /// Drives one `(path, method)` pair through the REAL router with the
