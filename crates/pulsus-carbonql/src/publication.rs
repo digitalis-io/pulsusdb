@@ -287,7 +287,8 @@ impl Publication {
 /// month. A record of a read makes none the owner. `of_account` are the rows of
 /// the account, the newest first.
 pub(crate) fn owner(of_account: &[Publication]) -> Option<&str> {
-    Some(&of_account.first()?.source_id)
+    let newest = of_account.iter().find(|row| row.is_delivery())?;
+    Some(&newest.source_id)
 }
 
 /// The newest row of a source's month that has a sequence, a delivery's or an
@@ -298,7 +299,7 @@ pub(crate) fn newest_in_order<'a>(
     scope: &[String],
 ) -> Option<&'a Publication> {
     let mut rows = of_account.iter();
-    rows.find(|row| row.is_of(source_id, scope) && row.is_delivery())
+    rows.find(|row| row.is_of(source_id, scope) && !row.sequence.is_empty())
 }
 
 /// What `row`, one of an account, is to a delivery of `source_id`.
@@ -306,6 +307,7 @@ pub(crate) fn same_scope(row: &Publication, source_id: &str, scope: &[String]) -
     match () {
         () if !row.is_of(source_id, scope) => SameScope::No,
         () if row.is_delivery() => SameScope::Delivery,
+        () if !row.sequence.is_empty() => SameScope::OrderOnly,
         () => SameScope::No,
     }
 }

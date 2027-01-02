@@ -101,7 +101,7 @@ const AHEAD_MS: i64 = 5 * 60 * 1000;
 /// What a new delivery has to satisfy; `now` is in Unix milliseconds.
 pub(crate) fn against(delivery: &Delivery<CarbonQl>, now: i64) -> Result<(), Refusal> {
     is_past("cloud_time", delivery.own.cloud_time, now)?;
-    Ok(())
+    is_past("read_at", delivery.own.read_at, now)
 }
 
 /// Whether the field `name` may say this time. One that is far ahead would

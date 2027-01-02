@@ -211,6 +211,7 @@ impl Part<'_> {
             fault(column, check);
         }
         if self.faults.is_empty() {
+            self.sub_accounts.extend(row.project());
             self.encoded.clear();
             if plan.stores_lines {
                 let id = row_id(&plan.provider, &plan.account, &plan.month_name, &key);

@@ -33,13 +33,13 @@ pub struct Outcome {
 /// A read that went wrong, told at once, without a reason.
 const fn outcome(
     name: &'static str,
-    _without_figure: &'static str,
-    _beside_figure: &'static str,
+    without_figure: &'static str,
+    beside_figure: &'static str,
 ) -> Outcome {
     Outcome {
         name,
-        without_figure: "",
-        beside_figure: "",
+        without_figure,
+        beside_figure,
         is_told_at_once: true,
         takes_reason: false,
     }

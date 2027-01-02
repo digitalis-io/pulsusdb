@@ -138,8 +138,15 @@ impl ReadRecord {
 
     /// What a new record has to satisfy; `now` is in Unix milliseconds.
     pub fn against(&self, now: i64) -> Result<(), Refusal> {
-        let _ = now;
-        Ok(())
+        if self.month.begin() > now {
+            let must = format!("{} has not begun", self.scope[1]);
+            return Err(Refusal::new("scope[1]", must));
+        }
+        terms::is_past("read_at", self.read_at, now)?;
+        match &self.confirmed {
+            Some(confirmed) => terms::is_past("cloud_time", confirmed.own.cloud_time, now),
+            None => Ok(()),
+        }
     }
 
     /// The manifest version it names; 0 when it names none.
@@ -282,8 +289,18 @@ pub enum MayRecord {
 /// Whether `record` is stored. `of_account` are the rows of its account, the
 /// newest first.
 pub fn may_record(source: &Source, of_account: &[Publication], record: &ReadRecord) -> MayRecord {
-    let _ = (source, of_account, record);
-    MayRecord::New
+    let source_id = source.source_id.as_str();
+    let mut stored = of_account.iter();
+    if stored.any(|stored| record.is(source_id, stored)) {
+        return MayRecord::Again;
+    }
+    if owner(of_account).is_some_and(|owner| owner != source_id) {
+        return MayRecord::Refused(Quarantine::Own(OTHER_SOURCE));
+    }
+    match &record.confirmed {
+        Some(confirmed) => confirms(source, of_account, record, confirmed),
+        None => MayRecord::New,
+    }
 }
 
 /// Whether what an `unchanged` names is what the month has.

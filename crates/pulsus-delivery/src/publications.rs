@@ -87,7 +87,7 @@ const NEWEST_EPOCH: &str = "\
 SELECT max(newest) AS epoch, max(latest) AS newest_published_at, arrayReverseSort(groupUniqArrayArray(of_scope)) AS scope_epochs,
        toUInt64(multiIf(epoch = 0, 0, max(held) > epoch, 2, 1)) AS claims, countEqual(groupArray(held), epoch) AS holders, {servers} AS servers
 FROM (SELECT hostName() AS host, max(epoch) AS newest, max(published_at) AS latest, count() AS held,
-             groupArrayIf(epoch, scope_key = {scope_key:UInt128}) AS of_scope
+             groupArrayIf(epoch, scope_key = {scope_key:UInt128} AND identity != '') AS of_scope
       FROM {all_servers:{language}_publications}
       WHERE tenant_id = {tenant:String}
       GROUP BY host)";
@@ -245,7 +245,7 @@ impl Counted for SourcePublication {
 
 const SOURCE_PUBLICATIONS: &str = "\
 WITH {newest},
-     last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:{language}_publications} WHERE tenant_id = {tenant:String} GROUP BY source_id)
+     last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:{language}_publications} WHERE tenant_id = {tenant:String} AND identity != '' GROUP BY source_id)
 SELECT source_id, last_epoch, last_publication_at, place, published_epoch, published_import, publication_claims, publication_holders, {servers} AS servers
 FROM (SELECT source_id, max(epoch) AS last_epoch, max(published) AS last_publication_at,
              maxIf(epoch, is_newest) AS published_epoch, anyIf(import, is_newest) AS published_import,
