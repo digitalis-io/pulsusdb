@@ -253,7 +253,7 @@ fn part_row<Kind: DataKind>(
         summary: read.summary,
         faults: read.faults.rows(),
         faults_total: read.faults.total,
-        held_at: now().as_millis() as i64,
+        held_at: now_ms(),
         claim_id: claim::new_claim_id()?,
     })
 }
@@ -263,6 +263,11 @@ pub(super) fn now() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
+}
+
+/// The same in milliseconds.
+pub(super) fn now_ms() -> i64 {
+    now().as_millis() as i64
 }
 
 #[cfg(test)]

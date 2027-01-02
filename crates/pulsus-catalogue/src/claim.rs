@@ -65,12 +65,20 @@ impl CatalogueTables {
         format!("{}_{name}", self.language)
     }
 
-    /// `table` as every server holds it.
+    /// `table`, a whole name with its database, as every server holds it.
     fn on_all_servers(&self, table: &str) -> String {
-        let database = &self.database;
         match &self.cluster {
-            Some(cluster) => format!("clusterAllReplicas('{cluster}', {database}.{table})"),
-            None => format!("{database}.{table}"),
+            Some(cluster) => format!("clusterAllReplicas('{cluster}', {table})"),
+            None => table.to_owned(),
+        }
+    }
+
+    /// The rows of `table` once each, whichever shard they are on.
+    pub fn on_every_shard(&self, table: &str) -> String {
+        let table = format!("{}.{table}", self.database);
+        match &self.cluster {
+            Some(cluster) => format!("cluster('{cluster}', {table})"),
+            None => table,
         }
     }
 
@@ -84,29 +92,38 @@ impl CatalogueTables {
 
     /// A statement's text for these tables. In `text`, `{language}` stands for
     /// theirs, `{all_servers:cost_sources}`
-    /// for that table as every server holds it, `{table:cost_sources}`
+    /// for that table as every server holds it, `{all_servers_system:mutations}`
+    /// for a table of ClickHouse's own on every server, `{table:cost_sources}`
     /// for it on the server that is asked, `{every_server}` for a table of one
     /// row on every server, `{shard}` for the shard of the server that reads a
-    /// row, and `{servers}` for the number of servers that answer.
+    /// row, `{servers}` for the number of servers that answer, and
+    /// `{on_cluster}` for what makes a change one of every server.
     pub fn render(&self, text: &str) -> String {
         let text = text.replace("{language}", self.language);
-        let rendered = put_tables(&text, "{all_servers:", |table| self.on_all_servers(table));
+        let rendered = put_tables(&text, "{all_servers:", |table| {
+            self.on_all_servers(&format!("{}.{table}", self.database))
+        });
+        let rendered = put_tables(&rendered, "{all_servers_system:", |table| {
+            self.on_all_servers(&format!("system.{table}"))
+        });
         let rendered = put_tables(&rendered, "{table:", |table| {
             format!("{}.{table}", self.database)
         });
-        let (every_server, shard, servers) = match &self.cluster {
+        let every_server = self.on_all_servers("system.one");
+        let (shard, servers, on_cluster) = match &self.cluster {
             Some(cluster) => {
-                let every_server = format!("clusterAllReplicas('{cluster}', system.one)");
                 // A subquery's value is nullable, a count never null.
                 let servers = format!("assumeNotNull((SELECT count() FROM {every_server}))");
-                (every_server, "getMacro('shard')", servers)
+                let on_cluster = format!(" ON CLUSTER '{cluster}'");
+                ("getMacro('shard')", servers, on_cluster)
             }
-            None => ("system.one".to_owned(), "'1'", "toUInt64(1)".to_owned()),
+            None => ("'1'", "toUInt64(1)".to_owned(), String::new()),
         };
         rendered
             .replace("{every_server}", &every_server)
             .replace("{shard}", shard)
             .replace("{servers}", &servers)
+            .replace("{on_cluster}", &on_cluster)
     }
 }
 

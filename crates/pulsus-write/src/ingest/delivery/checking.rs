@@ -20,7 +20,7 @@ use pulsus_delivery::verdict::{HashOfParts, Verdict};
 use tokio::time::Instant;
 
 use super::publishing::{Turns, publish};
-use super::receive::now;
+use super::receive::now_ms;
 
 /// How many deliveries one PulsusDB checks or publishes at a time, and how
 /// many of them for one tenant, whatever their kinds: one tenant alone always
@@ -240,7 +240,7 @@ impl<Kind: DataKind> Committed<Kind> {
         let (outcome, faults) = verdict.into_step();
         let step = (CHECK_STEP, outcome, faults);
         let (tenant, identity) = (&self.tenant, &self.id.identity);
-        let (attempt, now) = (&mut self.attempt, now().as_millis() as i64);
+        let (attempt, now) = (&mut self.attempt, now_ms());
         take_step(client, tables, tenant, identity, attempt, step, now)
             .await
             .map_err(|failure| failure.to_string())

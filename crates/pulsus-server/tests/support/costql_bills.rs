@@ -312,6 +312,18 @@ impl Reports<'_> {
         self.sums(report).await
     }
 
+    /// What was billed by a report that chose its bills while `epoch` was
+    /// the tenant's newest.
+    pub async fn billed_up_to(&self, tenant: &str, range: Range, epoch: u64) -> String {
+        let report = billed(&self.tables, self.lines, &span(tenant, range));
+        let chosen = "WHERE tenant_id = {tenant:String} AND dataset";
+        assert!(report.sql.contains(chosen), "{}", report.sql);
+        let earlier =
+            format!("WHERE epoch <= {epoch} AND tenant_id = {{tenant:String}} AND dataset");
+        let sql = report.sql.replace(chosen, &earlier);
+        self.sums(Statement { sql, ..report }).await
+    }
+
     /// What was billed for the charges of October, November and December, and
     /// what stands on their bills, which a PulsusDB at `port` answers.
     pub async fn by_month(&self, port: u16, tenant: &str) -> [[String; 2]; 3] {

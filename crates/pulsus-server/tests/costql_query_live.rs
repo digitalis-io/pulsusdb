@@ -1364,7 +1364,7 @@ fn stories() -> Vec<Story> {
 #[tokio::test(flavor = "multi_thread")]
 async fn up_to_the_last_reported_day() {
     skip_unless_live!();
-    let port: u16 = 31_286;
+    let port: u16 = 31_338;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_days_it")).await;
     let database = database.with_cost_tables().await;
     let client = client(&database).await;
@@ -1507,7 +1507,7 @@ async fn up_to_the_last_reported_day() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_that_is_new() {
     skip_unless_live!();
-    let port: u16 = 31_287;
+    let port: u16 = 31_339;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_new_it")).await;
     let database = database.with_cost_tables().await;
     let client = client(&database).await;
@@ -1703,7 +1703,7 @@ async fn now(client: &ChClient) -> (i64, i64) {
 #[tokio::test(flavor = "multi_thread")]
 async fn from_the_sender_to_the_panel() {
     skip_unless_live!();
-    let port: u16 = 31_288;
+    let port: u16 = 31_340;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_sender_it")).await;
     let database = database.with_cost_tables().await;
     let client = client(&database).await;
@@ -2082,7 +2082,7 @@ async fn refused_creates(sender: &Sender<'_>, client: &ChClient, database: &Scop
 async fn one_state_of_the_bills() {
     skip_unless_live!();
     const SECOND: &str = "read cost_publications";
-    let port: u16 = 31_289;
+    let port: u16 = 31_341;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_state_it")).await;
     let database = database.with_cost_tables().await;
     let client = client(&database).await;

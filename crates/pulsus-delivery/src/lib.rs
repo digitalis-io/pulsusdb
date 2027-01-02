@@ -20,6 +20,7 @@
 //! | [`import`] | an import's state, when it expires, and how it is shown |
 //! | [`verdict`] | what is wrong with a delivery as a whole |
 //! | [`publish`] | whether a delivery may follow another, and when its lines are all there |
+//! | [`removal`] | which lines no report can read any more, and their removal |
 //! | [`publications`] | the epochs of a tenant, and the statements over the publications |
 
 pub mod answer;
@@ -34,6 +35,7 @@ pub mod part;
 pub mod publications;
 pub mod publish;
 pub mod register;
+pub mod removal;
 pub mod secrets;
 pub mod sources;
 pub mod verdict;

@@ -3,9 +3,9 @@
 //!
 //! A request has a name by which a fault finds it: an insert that claims a
 //! row has its key without the tenant, the end of its deduplication token
-//! `<tenant>/<key>`; any other insert has its table's name; and a read has
-//! `read `, and the last of the tables of deliveries it names, or one of
-//! [`NAMED_READS`].
+//! `<tenant>/<key>`; any other insert has its table's name; a change of a
+//! table is `alter`; and a read has `read `, and the last of the tables of
+//! deliveries it names, or one of [`NAMED_READS`].
 //!
 //! Each connection carries one request: the proxy asks ClickHouse to close
 //! after its answer, so the end of an answer is the end of the stream.
@@ -31,6 +31,8 @@ pub enum Fault {
     /// ClickHouse gets it when [`LossyProxy::release`] says so, and its
     /// answer is passed on.
     Delay,
+    /// ClickHouse does not get it; this is its error code that is answered.
+    Refuse(i32),
 }
 
 /// Where a fault is laid.
@@ -193,6 +195,16 @@ fn serve(client: TcpStream, upstream: &str, shared: &(Mutex<Shared>, Condvar)) -
     if fault == Fault::LoseInsert {
         return client.shutdown(Shutdown::Both).ok();
     }
+    if let Fault::Refuse(code) = fault {
+        let body = format!("Code: {code}. DB::Exception: refused by the test. (TEST)\n");
+        let answer = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nX-ClickHouse-Exception-Code: {code}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(answer.as_bytes()).ok()?;
+        return client.shutdown(Shutdown::Both).ok();
+    }
     if matches!(fault, Fault::HoldBack | Fault::Delay) {
         wait_for(shared, &name, |shared| shared.released.contains(&name));
     }
@@ -257,7 +269,8 @@ fn take(reader: &mut impl BufRead, size: usize, bytes: &mut Vec<u8>) -> Option<(
 }
 
 /// Reads that go by a name of their own, and what only they say.
-const NAMED_READS: [(&str, &str); 4] = [
+const NAMED_READS: [(&str, &str); 5] = [
+    ("judged_batches", " AS next_batches"),
     ("newest_epoch", " AS newest_published_at"),
     ("scope_publications", "scope_key = "),
     ("lines_held", " AS charge_start"),
@@ -282,6 +295,9 @@ fn name_of(request: &Request) -> Option<String> {
         return Some(table.replace('`', ""));
     }
     let statement = String::from_utf8_lossy(&request.bytes);
+    if statement.contains("ALTER TABLE ") {
+        return Some("alter".to_owned());
+    }
     if !statement.contains("SELECT ") {
         return None;
     }
