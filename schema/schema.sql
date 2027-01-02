@@ -1494,175 +1494,184 @@ GROUP BY org_id, bucket, service, resource_id;
 -- `--@single` or `--@cluster`, but the last line of a statement does not:
 -- its semicolon has to reach both forms.
 --
--- The bill sources. In this table and the next a row is written once and
+-- DELIVERIES (issue #1146). The seven tables by which a source delivers are
+-- the same in every language that has deliveries, and stand here once. A run
+-- of lines prefixed `--@each ` comes out once for each language, `cost` alone
+-- so far: under the language's own marker, `{{language}}` replaced by its
+-- name. A line prefixed `--@each-cost ` is in the tables of that language
+-- only.
+--
+-- The sources. In this table and the next a row is written once and
 -- stands for good, so neither has a partition or a TTL. Their deduplication
 -- window outlives every row: an insert under the token of a row that stands
 -- stores nothing.
---@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_sources{{on_cluster}}
---@cost (
---@cost     tenant_id LowCardinality(String),
---@cost     source_id String,
---@cost     sha256 String,
---@cost     content String CODEC(ZSTD(3)),
---@cost     registered_at DateTime64(3, 'UTC'),
---@cost     claim_id UInt128
---@cost )
---@cost --@single  ENGINE = MergeTree
---@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_sources', '{replica}')
---@cost ORDER BY (tenant_id, source_id)
---@cost SETTINGS
---@cost --@single      non_replicated_deduplication_window = 2000000000,
---@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 3153600000,
---@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}}
---@cost COMMENT 'cost_retention_months={{cost_retention_months}} cost_revision_retention_days={{cost_revision_retention_days}}';
+--@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_sources{{on_cluster}}
+--@each (
+--@each     tenant_id LowCardinality(String),
+--@each     source_id String,
+--@each     sha256 String,
+--@each     content String CODEC(ZSTD(3)),
+--@each     registered_at DateTime64(3, 'UTC'),
+--@each     claim_id UInt128
+--@each )
+--@each --@single  ENGINE = MergeTree
+--@each --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.{{language}}_sources', '{replica}')
+--@each ORDER BY (tenant_id, source_id)
+--@each SETTINGS
+--@each --@single      non_replicated_deduplication_window = 2000000000,
+--@each --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 3153600000,
+--@each     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}}
+--@each-cost COMMENT 'cost_retention_months={{cost_retention_months}} cost_revision_retention_days={{cost_revision_retention_days}}';
 --
 -- The manifests of each source, a row a version.
---@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_manifests{{on_cluster}}
---@cost (
---@cost     tenant_id LowCardinality(String),
---@cost     source_id String,
---@cost     mapping_version UInt64,
---@cost     sha256 String,
---@cost     content String CODEC(ZSTD(3)),
---@cost     registered_at DateTime64(3, 'UTC'),
---@cost     claim_id UInt128
---@cost )
---@cost --@single  ENGINE = MergeTree
---@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_manifests', '{replica}')
---@cost ORDER BY (tenant_id, source_id, mapping_version)
---@cost SETTINGS
---@cost --@single      non_replicated_deduplication_window = 2000000000,
---@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 3153600000,
---@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+--@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_manifests{{on_cluster}}
+--@each (
+--@each     tenant_id LowCardinality(String),
+--@each     source_id String,
+--@each     mapping_version UInt64,
+--@each     sha256 String,
+--@each     content String CODEC(ZSTD(3)),
+--@each     registered_at DateTime64(3, 'UTC'),
+--@each     claim_id UInt128
+--@each )
+--@each --@single  ENGINE = MergeTree
+--@each --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.{{language}}_manifests', '{replica}')
+--@each ORDER BY (tenant_id, source_id, mapping_version)
+--@each SETTINGS
+--@each --@single      non_replicated_deduplication_window = 2000000000,
+--@each --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 3153600000,
+--@each     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
 --
 -- The deliveries of a source, a row for each create that was accepted. This
 -- table and the next two are claimed as the two above, but a token is kept
 -- 30 days: it is needed only by an insert whose request read "no row"
 -- before the row was there. `content` is the create's body as it was sent,
--- `registered` what is kept of its source, here the accounts that it sends.
---@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_imports{{on_cluster}}
---@cost (
---@cost     tenant_id LowCardinality(String),
---@cost     identity String,
---@cost     attempt UInt32,
---@cost     source_id String,
---@cost     content_hash String,
---@cost     content String CODEC(ZSTD(3)),
---@cost     quarantine_reason LowCardinality(String),
---@cost     validate_only Bool,
---@cost     registered Array(String),
---@cost     created_at DateTime64(3, 'UTC'),
---@cost     claim_id UInt128
---@cost )
---@cost --@single  ENGINE = MergeTree
---@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_imports', '{replica}')
---@cost ORDER BY (tenant_id, identity, attempt)
---@cost SETTINGS
---@cost --@single      non_replicated_deduplication_window = 1000000,
---@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
---@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+-- `registered` what the language keeps of its source: for a bill, the
+-- accounts of its registration.
+--@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_imports{{on_cluster}}
+--@each (
+--@each     tenant_id LowCardinality(String),
+--@each     identity String,
+--@each     attempt UInt32,
+--@each     source_id String,
+--@each     content_hash String,
+--@each     content String CODEC(ZSTD(3)),
+--@each     quarantine_reason LowCardinality(String),
+--@each     validate_only Bool,
+--@each     registered Array(String),
+--@each     created_at DateTime64(3, 'UTC'),
+--@each     claim_id UInt128
+--@each )
+--@each --@single  ENGINE = MergeTree
+--@each --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.{{language}}_imports', '{replica}')
+--@each ORDER BY (tenant_id, identity, attempt)
+--@each SETTINGS
+--@each --@single      non_replicated_deduplication_window = 1000000,
+--@each --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
+--@each     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
 --
 -- The steps of each import, in order: each is claimed once. `failures` are
 -- the faults of the delivery as a whole; those of a part are in its own row.
---@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_import_steps{{on_cluster}}
---@cost (
---@cost     tenant_id LowCardinality(String),
---@cost     identity String,
---@cost     attempt UInt32,
---@cost     step_number UInt32,
---@cost     outcome LowCardinality(String),
---@cost     failures Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
---@cost     happened_at DateTime64(3, 'UTC'),
---@cost     claim_id UInt128
---@cost )
---@cost --@single  ENGINE = MergeTree
---@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_import_steps', '{replica}')
---@cost ORDER BY (tenant_id, identity, attempt, step_number)
---@cost SETTINGS
---@cost --@single      non_replicated_deduplication_window = 1000000,
---@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
---@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+--@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_import_steps{{on_cluster}}
+--@each (
+--@each     tenant_id LowCardinality(String),
+--@each     identity String,
+--@each     attempt UInt32,
+--@each     step_number UInt32,
+--@each     outcome LowCardinality(String),
+--@each     failures Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
+--@each     happened_at DateTime64(3, 'UTC'),
+--@each     claim_id UInt128
+--@each )
+--@each --@single  ENGINE = MergeTree
+--@each --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.{{language}}_import_steps', '{replica}')
+--@each ORDER BY (tenant_id, identity, attempt, step_number)
+--@each SETTINGS
+--@each --@single      non_replicated_deduplication_window = 1000000,
+--@each --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
+--@each     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
 --
 -- The parts that arrived, a row each: what it holds, what is wrong with it,
--- and the batch its lines are stored under. Lines whose batch no row names
+-- and the batch its lines are stored under. `summary` is what the language
+-- keeps of the lines. Lines whose batch no row names
 -- never count.
---@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_import_parts{{on_cluster}}
---@cost (
---@cost     tenant_id LowCardinality(String),
---@cost     identity String,
---@cost     attempt UInt32,
---@cost     part UInt64,
---@cost     sha256 String,
---@cost     bytes UInt64,
---@cost     row_count UInt64,
---@cost     batch_id UUID,
---@cost     summary Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
---@cost     faults Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
---@cost     faults_total UInt64,
---@cost     held_at DateTime64(3, 'UTC'),
---@cost     claim_id UInt128
---@cost )
---@cost --@single  ENGINE = MergeTree
---@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_import_parts', '{replica}')
---@cost ORDER BY (tenant_id, identity, attempt, part)
---@cost SETTINGS
---@cost --@single      non_replicated_deduplication_window = 1000000,
---@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
---@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+--@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_import_parts{{on_cluster}}
+--@each (
+--@each     tenant_id LowCardinality(String),
+--@each     identity String,
+--@each     attempt UInt32,
+--@each     part UInt64,
+--@each     sha256 String,
+--@each     bytes UInt64,
+--@each     row_count UInt64,
+--@each     batch_id UUID,
+--@each-cost     summary Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
+--@each     faults Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
+--@each     faults_total UInt64,
+--@each     held_at DateTime64(3, 'UTC'),
+--@each     claim_id UInt128
+--@each )
+--@each --@single  ENGINE = MergeTree
+--@each --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.{{language}}_import_parts', '{replica}')
+--@each ORDER BY (tenant_id, identity, attempt, part)
+--@each SETTINGS
+--@each --@single      non_replicated_deduplication_window = 1000000,
+--@each --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
+--@each     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
 --
 -- The digests of a batch's lines, 32 bytes each, one row for each insert of
 -- lines. They are needed until the delivery has been checked.
---@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_import_digests{{on_cluster}}
---@cost (
---@cost     tenant_id LowCardinality(String),
---@cost     batch_id UUID,
---@cost     first_row UInt64,
---@cost     digests String CODEC(NONE),
---@cost     arrived_at DateTime('UTC')
---@cost )
---@cost --@single  ENGINE = MergeTree
---@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_import_digests', '{replica}')
---@cost PARTITION BY toYYYYMM(arrived_at)
---@cost ORDER BY (tenant_id, batch_id, first_row)
---@cost TTL arrived_at + INTERVAL 90 DAY
---@cost SETTINGS
---@cost     ttl_only_drop_parts = 1, old_parts_lifetime = 60, index_granularity = 8192{{storage_policy_local}};
+--@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_import_digests{{on_cluster}}
+--@each (
+--@each     tenant_id LowCardinality(String),
+--@each     batch_id UUID,
+--@each     first_row UInt64,
+--@each     digests String CODEC(NONE),
+--@each     arrived_at DateTime('UTC')
+--@each )
+--@each --@single  ENGINE = MergeTree
+--@each --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.{{language}}_import_digests', '{replica}')
+--@each PARTITION BY toYYYYMM(arrived_at)
+--@each ORDER BY (tenant_id, batch_id, first_row)
+--@each TTL arrived_at + INTERVAL 90 DAY
+--@each SETTINGS
+--@each     ttl_only_drop_parts = 1, old_parts_lifetime = 60, index_granularity = 8192{{storage_policy_local}};
 --
--- Each publication of a bill: the import whose lines count for a scope from
--- its epoch on. The dates cover those of the scope's earlier bills too, so a
--- report that looks for one of them finds the newest.
---@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_publications{{on_cluster}}
---@cost (
---@cost     tenant_id LowCardinality(String),
---@cost     epoch UInt64,
---@cost     source_id String,
---@cost     dataset LowCardinality(String),
---@cost     scope Array(String),
---@cost     scope_key UInt128,
---@cost     sequence Array(UInt64),
---@cost     mapping_version UInt64,
---@cost     identity String,
---@cost     attempt UInt32,
---@cost     batches Array(UUID),
---@cost     row_count UInt64,
---@cost     charged_from DateTime('UTC'),
---@cost     charged_until DateTime('UTC'),
---@cost     billed_from DateTime('UTC'),
---@cost     billed_until DateTime('UTC'),
---@cost     arrived_at DateTime64(3, 'UTC'),
---@cost     published_at DateTime64(3, 'UTC'),
---@cost     claim_id UInt128,
---@cost     INDEX by_scope scope_key TYPE bloom_filter GRANULARITY 1,
---@cost     INDEX by_charges (charged_from, charged_until) TYPE minmax GRANULARITY 1,
---@cost     INDEX by_bills (billed_from, billed_until) TYPE minmax GRANULARITY 1
---@cost )
---@cost --@single  ENGINE = MergeTree
---@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_publications', '{replica}')
---@cost ORDER BY (tenant_id, epoch)
---@cost SETTINGS
---@cost --@single      non_replicated_deduplication_window = 1000000,
---@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
---@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+-- Each publication of a delivery: the import whose lines count for a scope
+-- from its epoch on. The dates of a bill cover those of the scope's earlier
+-- bills too, so a report that looks for one of them finds the newest.
+--@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_publications{{on_cluster}}
+--@each (
+--@each     tenant_id LowCardinality(String),
+--@each     epoch UInt64,
+--@each     source_id String,
+--@each-cost     dataset LowCardinality(String),
+--@each     scope Array(String),
+--@each     scope_key UInt128,
+--@each     sequence Array(UInt64),
+--@each     mapping_version UInt64,
+--@each     identity String,
+--@each     attempt UInt32,
+--@each     batches Array(UUID),
+--@each     row_count UInt64,
+--@each-cost     charged_from DateTime('UTC'),
+--@each-cost     charged_until DateTime('UTC'),
+--@each-cost     billed_from DateTime('UTC'),
+--@each-cost     billed_until DateTime('UTC'),
+--@each     arrived_at DateTime64(3, 'UTC'),
+--@each     published_at DateTime64(3, 'UTC'),
+--@each     claim_id UInt128,
+--@each     INDEX by_scope scope_key TYPE bloom_filter GRANULARITY 1,
+--@each-cost     INDEX by_charges (charged_from, charged_until) TYPE minmax GRANULARITY 1,
+--@each-cost     INDEX by_bills (billed_from, billed_until) TYPE minmax GRANULARITY 1
+--@each )
+--@each --@single  ENGINE = MergeTree
+--@each --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.{{language}}_publications', '{replica}')
+--@each ORDER BY (tenant_id, epoch)
+--@each SETTINGS
+--@each --@single      non_replicated_deduplication_window = 1000000,
+--@each --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
+--@each     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
 
 -- The lines of the bills: the 69 columns of FOCUS 1.5's Cost and Usage, in
 -- byte order of their names. An insert holds lines of one shard alone.

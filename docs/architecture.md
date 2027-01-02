@@ -79,7 +79,8 @@ pulsusdb/
 │   ├── pulsus-promql/         # PromQL planner + hybrid evaluation engine
 │   ├── pulsus-traceql/        # TraceQL lexer, parser and validator
 │   ├── pulsus-catalogue/      # small tables whose every row is written once: the claim, and when two bodies are the same
-│   ├── pulsus-costql/         # CostQL's storage side: FOCUS columns, bill sources and manifests
+│   ├── pulsus-delivery/       # how data is registered, sent in parts, checked and published, whatever it is
+│   ├── pulsus-costql/         # CostQL's storage side: FOCUS columns, bills, and what a bill decides of its delivery
 │   └── pulsus-ruler/          # rule storage, evaluation loop, write-back
 └── docs/
 ```
@@ -219,7 +220,9 @@ Retention is the TTL each table is created with in `schema/schema.sql`. `PULSUS_
 
 ---
 
-**A bill arrives in parts** (`crates/pulsus-costql/src/delivery`, `crates/pulsus-write/src/ingest/costql`). Its create claims a row in `cost_imports`; each part then goes this way, never more than about a thousand lines in memory:
+**Deliveries are one piece of code for every kind of data** (`crates/pulsus-delivery`, `crates/pulsus-write/src/ingest/delivery`, `crates/pulsus-server/src/delivery_api`), and it asks nowhere which kind it has. What a kind decides is the trait `DataKind` in `crates/pulsus-delivery/src/kind.rs`: its tables' names, its fields, its limits, how a part is read, what is wrong with a whole delivery, which one may follow another, and the words of its log. Bills are the one kind so far (`crates/pulsus-costql/src/kind.rs`).
+
+**A bill arrives in parts.** Its create claims a row in `cost_imports`; each part then goes this way, never more than about a thousand lines in memory:
 
 ```text
 body ──► a file under ./spool/costql/, hashed on the way          no line in memory
@@ -229,9 +232,9 @@ file ──► 1,024 lines at a time: check, digest, sum, encode        one thre
 all stored ──► claim the part's row in cost_import_parts
 ```
 
-The lines are stored under a batch ID made for this try, and the part's row names it. So a try that is cut short leaves lines that no row names, which never count, and the part is sent again under a batch of its own. A part that arrived as it was sent but is wrong is held too: its row has the faults and no batch. An import's state is read from its rows and nowhere written: `cost_import_steps` holds one claimed row a step, the first the commit or the expiry, the second the verdict, the later ones why it could not be published, and its replays. **No read returns a claimed row before every server that answers holds it**, so no answer names a state that another server may not know yet. What one try has seen, the next has to show too: otherwise the one server that held a row could go away between two tries, and the others would answer as if it had never been. A server that answers alone may lack a row altogether, so a read also looks for gaps: among the steps, and from the commit on among the parts (`complete` in `crates/pulsus-costql/src/delivery/catalogue.rs`).
+The lines are stored under a batch ID made for this try, and the part's row names it. So a try that is cut short leaves lines that no row names, which never count, and the part is sent again under a batch of its own. A part that arrived as it was sent but is wrong is held too: its row has the faults and no batch. An import's state is read from its rows and nowhere written: `cost_import_steps` holds one claimed row a step, the first the commit or the expiry, the second the verdict, the later ones why it could not be published, and its replays. **No read returns a claimed row before every server that answers holds it**, so no answer names a state that another server may not know yet. What one try has seen, the next has to show too: otherwise the one server that held a row could go away between two tries, and the others would answer as if it had never been. A server that answers alone may lack a row altogether, so a read also looks for gaps: among the steps, and from the commit on among the parts (`complete` in `crates/pulsus-delivery/src/catalogue.rs`).
 
-**A commit starts the check, and does not wait for it** (`crates/pulsus-write/src/ingest/costql/checking.rs`). It compares the SHA-256 of all digests and the sums of the parts with what the create declared, and claims step 2 with the verdict. The digests are read one row at a time, and no line is read again. Measured on the heap, without the rows of the parts: 4.2 MB at the highest while the digests of 100,000 lines are read and hashed, 4.6 MB for those of 20,000,000. The rows of the parts, each with its sums and first faults, are in memory whole. Where a part has a fault the verdict is there without reading anything.
+**A commit starts the check, and does not wait for it** (`crates/pulsus-write/src/ingest/delivery/checking.rs`). It compares the SHA-256 of all digests and the sums of the parts with what the create declared, and claims step 2 with the verdict. The digests are read one row at a time, and no line is read again. Measured on the heap, without the rows of the parts: 4.2 MB at the highest while the digests of 100,000 lines are read and hashed, 4.6 MB for those of 20,000,000. The rows of the parts, each with its sums and first faults, are in memory whole. Where a part has a fault the verdict is there without reading anything.
 
 | | |
 |---|---|
@@ -240,7 +243,7 @@ The lines are stored under a batch ID made for this try, and the part's row name
 | Two servers at once | Both compute the same, and the claim keeps one |
 | Digests that the asked server has not copied yet | Read again for 10 s, then the check ends without a verdict and says so in the log. They are never a fault of the sender |
 
-**A bill that passes is published next, in the same place** (`crates/pulsus-write/src/ingest/costql/publishing.rs`). A publication is one claimed row of `cost_publications`, numbered by an epoch that counts up for each tenant, and it names every batch of the bill: with the row the whole bill counts, without it no line does. The newest epoch of a scope is its bill.
+**A bill that passes is published next, in the same place** (`crates/pulsus-write/src/ingest/delivery/publishing.rs`). A publication is one claimed row of `cost_publications`, numbered by an epoch that counts up for each tenant, and it names every batch of the bill: with the row the whole bill counts, without it no line does. The newest epoch of a scope is its bill.
 
 ```text
 1  count the bill's lines on every server, once a second for 10 s at most;
@@ -257,9 +260,9 @@ The lines are stored under a batch ID made for this try, and the part's row name
      another's row stands ──► back to 2
 ```
 
-No bill of the scope is overlooked. Each epoch is the newest plus 1, so a server that holds 11 rows of the tenant and has 11 as its newest lacks none. What was published up to epoch 11 is then known, and step 3 has to show all of it that is the scope's, whichever server answers. What comes later takes epoch 12, which makes the claim fail and both be read again. Without that, a server that lacks epoch 10 could hold epoch 11, and the earlier of two bills would count for good. Within one PulsusDB the bills of a tenant do steps 2 to 4 one after the other. Every line is there when the servers of a shard all have the same number, and the shards together have as many as the bill. A server that is away is not waited for. `may_publish` in `crates/pulsus-costql/src/delivery/publish.rs` is the one place that says whether a bill may follow another, for the create too.
+No bill of the scope is overlooked. Each epoch is the newest plus 1, so a server that holds 11 rows of the tenant and has 11 as its newest lacks none. What was published up to epoch 11 is then known, and step 3 has to show all of it that is the scope's, whichever server answers. What comes later takes epoch 12, which makes the claim fail and both be read again. Without that, a server that lacks epoch 10 could hold epoch 11, and the earlier of two bills would count for good. Within one PulsusDB the bills of a tenant do steps 2 to 4 one after the other. Every line is there when the servers of a shard all have the same number, and the shards together have as many as the bill. A server that is away is not waited for. `may_follow` in `crates/pulsus-delivery/src/publish.rs` is the one place that says whether a bill may follow another, for the create too.
 
-An import's state is read in one place from its steps and its scope's publications (`BY_SIGN` in `crates/pulsus-costql/src/delivery/import.rs`). No step says "published", so nothing can contradict the row. An epoch that was stored by a server which is then lost stays taken: [schemas.md §10.3](schemas.md) says what an operator does.
+An import's state is read in one place from its steps and its scope's publications (`by_sign` in `crates/pulsus-delivery/src/import.rs`). No step says "published", so nothing can contradict the row. An epoch that was stored by a server which is then lost stays taken: [schemas.md §10.3](schemas.md) says what an operator does.
 
 ## 4. Ingestion pipeline (writer)
 
