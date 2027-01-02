@@ -495,10 +495,12 @@ async fn a_delivery_is_checked() {
         assert_eq!(server.register(tenant, &narrow).status, 201);
         let reply = server.register_manifest(tenant, "gcp-narrow", 1);
         assert_eq!(reply.status, 201, "{}", reply.body);
+        let scope = json!({"scope": [OF_BOTH[1 - i].account, "202611", "2026-11-15"]});
         for body in [
             bill.delivery("another-account", 1_000_000),
             bill.validation("another-account", 1_000_000),
         ] {
+            let body = with(&body, scope.clone());
             let import = send_of(&server, tenant, "gcp-narrow", &body, &[bill.whole()]);
             Ends {
                 per_part: 1_000_000,
@@ -552,7 +554,7 @@ async fn a_delivery_is_checked() {
         let [third, second] = [3, 2].map(|revision| {
             with(
                 &bill.delivery(&format!("revision-{revision}"), 1_000_000),
-                json!({"scope": ["A", "revisions"], "sequence": [1, revision, 4200]}),
+                json!({"scope": ["A", "revisions", "2026-11-15"], "sequence": [1, revision, 4200]}),
             )
         });
         assert_eq!(listed(&server, tenant), "published");

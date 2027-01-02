@@ -2136,6 +2136,7 @@ dependencies = [
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-delivery",
+ "pulsus-language",
  "pulsus-model",
  "pulsus-promql",
  "pulsus-schema",
@@ -2180,6 +2181,15 @@ dependencies = [
  "serde_json",
  "snap",
  "tokio",
+]
+
+[[package]]
+name = "pulsus-language"
+version = "0.0.0"
+dependencies = [
+ "pulsus-model",
+ "pulsus-promql",
+ "pulsus-re2",
 ]
 
 [[package]]
@@ -2279,6 +2289,7 @@ dependencies = [
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-costql",
+ "pulsus-language",
  "pulsus-logql",
  "pulsus-meter",
  "pulsus-model",
@@ -2395,6 +2406,7 @@ dependencies = [
  "pulsus-config",
  "pulsus-costql",
  "pulsus-delivery",
+ "pulsus-language",
  "pulsus-logql",
  "pulsus-meter",
  "pulsus-model",

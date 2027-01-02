@@ -1,15 +1,16 @@
-SELECT labels, groupArray((point, toString(assumeNotNull(amount)))) AS points
-FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount
+WITH point >= {reported_from_other:UInt32} AND point < {reported_until_other:UInt32} AS is_reported
+SELECT labels, groupArrayIf((point, assumeNotNull(toString(amount))), missing = 0 AND is_reported) AS points, minOrNullIf(point, missing > 0 AND is_reported) AS first_lacking
+FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount, sum(part_missing) AS missing
       FROM (WITH toUnixTimestamp(ChargePeriodStart) * 1000 AS start_ms
             SELECT [ifNull(ServiceProviderName, ''), ifNull(BillingCurrency, ''), ifNull(BillingCurrency, '')] AS labels,
                    toUInt32(if(start_ms < {first_end:Int64}, 0, intDiv(start_ms - {first_end:Int64}, {step:Int64}) + 1)) AS first_point,
                    toUInt32(least({last:Int64}, intDiv(start_ms + {range:Int64} - {first_end:Int64}, {step:Int64}))) AS last_point,
-                   sum(toDecimal256(EffectiveCost, 12)) AS part_amount
+                   sum(toDecimal256(EffectiveCost, 12)) AS part_amount, countIf(isNull(EffectiveCost)) AS part_missing
             FROM pulsus.focus_rows_CostAndUsage
             WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN (SELECT source_id, arrayJoin(newest_batches) AS batch_id
 FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batches
       FROM pulsus.cost_publications
-      WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
+      WHERE tenant_id = {tenant:String} AND dataset = {dataset:String} AND epoch <= {epoch:UInt64}
         AND charged_from < {until:DateTime('UTC')} AND charged_until > {from:DateTime('UTC')}
       GROUP BY scope_key)
 SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0)

@@ -2,6 +2,9 @@
 
 use pulsus_promql::SelectorSpec;
 use pulsus_promql::plan::PlanParams;
+use serde::Serialize;
+
+use crate::coverage::Limits;
 
 /// The windows that a statement works out, in Unix milliseconds. Window `k`
 /// ends at `first_end + k × step`, which is not in it, and is `range` long.
@@ -14,7 +17,29 @@ pub struct Grid {
     /// The number of the last window: 0 with `@`.
     pub last: i64,
     pub range: i64,
+    /// A chart whose windows overlap, each at its own time: one that is not
+    /// whole would look like a fall in costs.
+    pub rolling: bool,
     pub stamps: Stamps,
+}
+
+/// What becomes of a window at the limits of a series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Window {
+    Whole,
+    /// Its costs are those of a part of it, in Unix seconds.
+    Shortened(u32, u32),
+    Unreported(Reason),
+}
+
+/// Why a series has no point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    NotYetReported,
+    IncompleteSource,
+    /// A line lacks the amount that is asked for.
+    BasisUnavailable,
 }
 
 /// The times of an answer's points: `first + k × step`.
@@ -37,11 +62,13 @@ impl Grid {
             of_one_window: selector.at_ms.is_some(),
         };
         let first = selector.at_ms.unwrap_or(stamps.first);
+        let range = selector.range_ms.unwrap_or(0);
         Grid {
             first_end: first.saturating_sub(selector.offset_ms),
             step,
             last: if stamps.of_one_window { 0 } else { stamps.last },
-            range: selector.range_ms.unwrap_or(0),
+            range,
+            rolling: params.step_ms > 0 && range > step && !stamps.of_one_window,
             stamps,
         }
     }
@@ -49,14 +76,78 @@ impl Grid {
     /// Between which Unix seconds, the second one not in it, a charge starts
     /// that is in a window.
     pub fn span(&self) -> (u32, u32) {
-        let last_end = self
+        (self.seconds(0).0, self.seconds(self.last).1)
+    }
+
+    /// The same of one window.
+    fn seconds(&self, number: i64) -> (u32, u32) {
+        let end = self
             .first_end
-            .saturating_add(self.last.saturating_mul(self.step));
+            .saturating_add(number.saturating_mul(self.step));
         (
-            first_second(self.first_end.saturating_sub(self.range)),
-            first_second(last_end),
+            first_second(end.saturating_sub(self.range)),
+            first_second(end),
         )
     }
+
+    /// Whether a charge within the limits can be in a window.
+    pub fn reaches(&self, limits: Limits) -> bool {
+        (0..=self.last).any(|number| {
+            let (from, until) = self.seconds(number);
+            from.max(limits.from) < until.min(limits.until)
+        })
+    }
+
+    /// The numbers of the windows that are shown where they have charges,
+    /// the second one not among them.
+    pub fn reported(&self, limits: Limits) -> (u32, u32) {
+        let windows = 0..u32::try_from(self.last + 1).unwrap_or(u32::MAX);
+        if !self.rolling {
+            return (windows.start, windows.end);
+        }
+        let first = |is_it: &dyn Fn((u32, u32)) -> bool| {
+            let (mut low, mut high) = (windows.start, windows.end);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if is_it(self.seconds(i64::from(middle))) {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            low
+        };
+        (
+            first(&|(from, _)| begins_complete(from, limits)),
+            first(&|(_, until)| !ends_complete(until, limits)),
+        )
+    }
+
+    pub fn window(&self, number: i64, limits: Limits) -> Window {
+        let (from, until) = self.seconds(number);
+        if begins_complete(from, limits) && ends_complete(until, limits) {
+            return Window::Whole;
+        }
+        let (kept_from, kept_until) = (from.max(limits.from), until.min(limits.until));
+        if kept_from < kept_until && !self.rolling {
+            return Window::Shortened(kept_from, kept_until);
+        }
+        Window::Unreported(if ends_complete(until, limits) {
+            Reason::IncompleteSource
+        } else {
+            Reason::NotYetReported
+        })
+    }
+}
+
+/// Whether costs are complete from a window's beginning on.
+fn begins_complete(from: u32, limits: Limits) -> bool {
+    from >= limits.from
+}
+
+/// Whether costs are complete up to a window's end.
+fn ends_complete(until: u32, limits: Limits) -> bool {
+    until <= limits.until
 }
 
 /// The first whole second at `time` or after it, as far as a column can hold
@@ -225,5 +316,126 @@ mod tests {
                 let _ = grid.stamps.of_window(u64::MAX).next();
             }
         }
+    }
+
+    /// T7: a source that is complete from 2 November, 00:00, to 2 December,
+    /// 08:00.
+    #[test]
+    fn windows_at_the_limits() {
+        const HOUR: i64 = 3_600_000;
+        const FROM: u32 = 1_793_577_600;
+        const UNTIL: u32 = 1_796_198_400;
+        const LIMITS: Limits = Limits {
+            from: FROM,
+            until: UNTIL,
+        };
+        const LATE: Window = Window::Unreported(Reason::NotYetReported);
+        const EARLY: Window = Window::Unreported(Reason::IncompleteSource);
+        let (start, cutoff) = (i64::from(FROM) * SECOND, i64::from(UNTIL) * SECOND);
+        let grid_of = |range: &str, times: Times| {
+            let (_, plan) = planned(&format!("sum_over_time(costql:effective{range})"), times);
+            Grid::new(&plan.selectors[0], &plan.params)
+        };
+        let windows = |grid: &Grid, limits: Limits| -> Vec<Window> {
+            (0..=grid.last)
+                .map(|number| grid.window(number, limits))
+                .collect()
+        };
+        let of_last = |from: i64| Window::Shortened((from / SECOND) as u32, UNTIL);
+        let of_first = |until: i64| Window::Shortened(FROM, (until / SECOND) as u32);
+        let whole = Window::Whole;
+        let next_day = cutoff - 8 * HOUR + DAY;
+        let cases: [(&str, Times, &[Window]); 15] = [
+            // Windows that overlap.
+            (
+                "[1d]",
+                Times::chart(cutoff - HOUR, cutoff + 2 * HOUR, HOUR),
+                &[whole, whole, LATE, LATE],
+            ),
+            (
+                "[1d]",
+                Times::chart(start + DAY - HOUR, start + DAY + HOUR, HOUR),
+                &[EARLY, whole, whole],
+            ),
+            // Windows as long as the step.
+            (
+                "[1h]",
+                Times::chart(cutoff - HOUR, cutoff + 2 * HOUR, HOUR),
+                &[whole, whole, LATE, LATE],
+            ),
+            (
+                "[1h]",
+                Times::chart(start, start + HOUR, HOUR),
+                &[EARLY, whole],
+            ),
+            (
+                "[1d]",
+                Times::chart(next_day, next_day + DAY, DAY),
+                &[of_last(next_day - DAY), LATE],
+            ),
+            // With gaps between them.
+            (
+                "[1h]",
+                Times::chart(cutoff, cutoff + DAY, DAY),
+                &[whole, LATE],
+            ),
+            // One second about each limit, at one time.
+            ("[1h]", Times::instant(cutoff - SECOND), &[whole]),
+            ("[1h]", Times::instant(cutoff), &[whole]),
+            (
+                "[1h]",
+                Times::instant(cutoff + SECOND),
+                &[of_last(cutoff + SECOND - HOUR)],
+            ),
+            ("[1h]", Times::instant(start + HOUR + SECOND), &[whole]),
+            ("[1h]", Times::instant(start + HOUR), &[whole]),
+            (
+                "[1h]",
+                Times::instant(start + HOUR - SECOND),
+                &[of_first(start + HOUR - SECOND)],
+            ),
+            (
+                "[2d]",
+                Times::instant(start + DAY),
+                &[of_first(start + DAY)],
+            ),
+            // One that holds both.
+            (
+                "[60d]",
+                Times::instant(cutoff + DAY),
+                &[Window::Shortened(FROM, UNTIL)],
+            ),
+            // One window for a chart's every time.
+            (
+                "[30d] @ 1796299200",
+                Times::chart(cutoff, cutoff + DAY, DAY),
+                &[of_last(1_796_299_200_000 - 30 * DAY)],
+            ),
+        ];
+        for (range, times, expected) in cases {
+            let grid = grid_of(range, times);
+            // Of windows that overlap the statement gives the whole ones,
+            // and of all others every one.
+            let (first, until) = grid.reported(LIMITS);
+            let given: Vec<bool> = (0..expected.len() as u32)
+                .map(|number| (first..until).contains(&number))
+                .collect();
+            let is_given = |window: &Window| !grid.rolling || *window == whole;
+            let expected_given = expected.iter().map(is_given).collect();
+            assert_eq!(
+                (windows(&grid, LIMITS), given),
+                (expected.to_vec(), expected_given),
+                "{range} {}",
+                times.start
+            );
+        }
+        // Where nothing is complete before the limits' end, and none are set.
+        let none = Limits { from: 0, until: 0 };
+        assert_eq!(
+            windows(&grid_of("[1h]", Times::instant(cutoff)), none),
+            [LATE]
+        );
+        let later = Times::instant(cutoff + DAY);
+        assert_eq!(windows(&grid_of("[1h]", later), Limits::NONE), [whole]);
     }
 }

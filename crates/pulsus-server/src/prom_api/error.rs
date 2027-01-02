@@ -326,10 +326,10 @@ fn read_error_parts(error: &ReadError) -> (StatusCode, &'static str, String) {
         ReadError::Contract(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
         }
-        // A cost query is refused as the cost routes refuse.
-        ReadError::Cost(refused) => {
-            let answer = refused.answer();
-            (http_status(answer.status), answer.error_type, refused.text())
+        // A language's refusal says how it is answered.
+        ReadError::Language(refused) => {
+            let code = refused.code;
+            (http_status(code.status()), code.error_type(), refused.to_string())
         }
         // Issue #85 (M6-08c): the name-less-selector fan-out cap
         // (`TooBroadReason::MetricFanout`) rides the existing

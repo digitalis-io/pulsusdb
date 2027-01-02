@@ -121,14 +121,14 @@ pub(crate) enum ApiError {
 }
 
 impl From<ParamError> for ApiError {
-    fn from(e: ParamError) -> Self {
-        ApiError::Param(e)
+    fn from(error: ParamError) -> Self {
+        ApiError::Param(error)
     }
 }
 
 impl From<LogQlError> for ApiError {
-    fn from(e: LogQlError) -> Self {
-        ApiError::LogQl(e)
+    fn from(error: LogQlError) -> Self {
+        ApiError::LogQl(error)
     }
 }
 
@@ -143,8 +143,8 @@ pub(crate) fn memory_response(path: &str, message: &str) -> Option<Response> {
 }
 
 impl From<ReadError> for ApiError {
-    fn from(e: ReadError) -> Self {
-        ApiError::Read(e)
+    fn from(error: ReadError) -> Self {
+        ApiError::Read(error)
     }
 }
 
@@ -248,7 +248,7 @@ fn read_error_parts(error: &ReadError) -> (StatusCode, String) {
         }
         // M7-A5a: a histogram-decode failure is a metrics-only data-
         // integrity defect (unreachable from LogQL), 500.
-        ReadError::HistogramDecode(_) | ReadError::Contract(_) | ReadError::Cost(_) => {
+        ReadError::HistogramDecode(_) | ReadError::Contract(_) | ReadError::Language(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
         ReadError::Clickhouse(ch) => match ch {

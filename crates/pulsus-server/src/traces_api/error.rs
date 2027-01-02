@@ -429,7 +429,7 @@ fn read_error_parts(error: &ReadError) -> (StatusCode, String) {
         // A `metric_hist_samples` row that cannot rebuild a histogram is
         // our data-integrity defect, not the request's — a genuine 500.
         // Pinned by `a_histogram_decode_failure_stays_500`.
-        ReadError::HistogramDecode(_) | ReadError::Contract(_) | ReadError::Cost(_) => {
+        ReadError::HistogramDecode(_) | ReadError::Contract(_) | ReadError::Language(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
         // The INNERS are enumerated rather than left on a `_` so a new

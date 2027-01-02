@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::bill::{self, BillTerms, delivery};
 use crate::kind::CostQl;
-use crate::source::Manifest;
+use crate::source::{Manifest, Registration};
 
 /// The cost agent's own create.
 fn create() -> Value {
@@ -26,6 +26,7 @@ fn create() -> Value {
         "row_count": 5,
         "content_hash": "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e",
         "control_totals": {"USD": {"billed": "11.691500000000", "effective": "18.891500000000"}},
+        "source_read_at": "2026-11-15T16:05:00Z",
     })
 }
 
@@ -84,6 +85,9 @@ fn every_field_has_its_rule() {
         json!({"control_totals": {"USD": {"billed": "9".repeat(26), "effective": "0"}}}),
         json!({"validate_only": false}),
         json!({"validate_only": true, "manifest": manifest()}),
+        json!({"source_read_at": "absent"}),
+        json!({"source_read_at": "1971-01-01T00:00:00Z"}),
+        json!({"source_read_at": "2105-12-31T23:59:59Z"}),
     ];
     for changes in accepted {
         assert_eq!(answer(changes.clone()), "accepted", "{changes}");
@@ -110,6 +114,15 @@ fn every_field_has_its_rule() {
         }
     }
 
+    let read_at = |changes: Value| {
+        let sent = delivery(&with(changes)).expect("accepted");
+        sent.own.source_read_at
+    };
+    let second_of_december = json!({"source_read_at": "2026-12-02T06:05:00Z"});
+    assert_eq!(read_at(second_of_december), Some(1_796_191_500));
+    assert_eq!(read_at(json!({"source_read_at": "absent"})), None);
+
+    let time = "must be a time in UTC such as 2026-12-02T06:05:00Z";
     let id = "must be 1 to 256 printable ASCII characters";
     let scope = "must be a list of non-empty texts";
     let sequence = "must be a list of whole numbers from 0 to 9007199254740991";
@@ -204,6 +217,17 @@ fn every_field_has_its_rule() {
         ("control_totals", usd(""), sums),
         ("validate_only", json!(1), "must be true or false"),
         ("manifest", manifest(), "only with validate_only"),
+        ("source_read_at", json!("2026-12-02T06:05:00+01:00"), time),
+        ("source_read_at", json!("2026-12-02T06:05:00.5Z"), time),
+        ("source_read_at", json!("2026-12-02T06:05:00"), time),
+        ("source_read_at", json!("2026-12-02 06:05:00Z"), time),
+        ("source_read_at", json!("2026-12-02"), time),
+        ("source_read_at", json!("2026-02-30T06:05:00Z"), time),
+        ("source_read_at", json!("2026-12-02T24:00:00Z"), time),
+        ("source_read_at", json!("2026-12-02T06:60:00Z"), time),
+        ("source_read_at", json!("2026-12-02T06:05:60Z"), time),
+        ("source_read_at", json!(1_796_191_500), time),
+        ("source_read_at", json!(null), time),
         ("source_failure", json!("a"), "not accepted yet"),
         ("sequnce", json!([]), "unknown field"),
     ];
@@ -260,37 +284,62 @@ fn every_field_has_its_rule() {
         assert_eq!(answer(changes.clone()), text, "{changes}");
     }
 
-    let of_manifest = |scope_keys| Manifest {
-        scope_keys,
-        ..Manifest::parse(manifest().to_string().as_bytes()).expect("a manifest")
+    let of_manifest = |scope_keys: &[&str]| {
+        let mut body = manifest();
+        if !scope_keys.is_empty() {
+            body["scope_keys"] = json!(scope_keys);
+        }
+        Manifest::parse(body.to_string().as_bytes()).expect("a manifest")
     };
+    let registration = json!({
+        "source_id": "gcp-main",
+        "account_scope": ["A"],
+        "expected_coverage": {"datasets": ["CostAndUsage"], "within_hours": 24},
+    });
+    let registration = registration.to_string();
+    let registration = Registration::parse(registration.as_bytes()).expect("a registration");
+    let by_day = &["BillingAccountId", "invoice_month", "ChargePeriodStart"][..];
     for (changes, scope_keys, text) in [
-        (json!({}), None, "accepted"),
-        (json!({}), Some(3), "accepted"),
+        (json!({}), by_day, "accepted"),
+        (json!({"source_read_at": "absent"}), &[], "accepted"),
         (
             json!({"sequence": [1, 2]}),
-            None,
+            &[],
             "sequence: must have 3 elements, the manifest's sequence_elements",
         ),
         (
             json!({"scope": ["A", "202611"]}),
-            Some(3),
+            by_day,
             "scope: must have 3 elements, the manifest's scope_keys",
         ),
-        (json!({"scope": ["A", "202611"]}), None, "accepted"),
+        (
+            json!({"scope": ["A", "202611"], "source_read_at": "absent"}),
+            &[],
+            "accepted",
+        ),
         (
             json!({"focus_version": "1.4"}),
-            None,
+            &[],
             "focus_version: must be 1.5, as manifest 1 says",
         ),
         (
             json!({"focus_version": 1.5}),
-            None,
+            &[],
             "focus_version: must be 1.5, as manifest 1 says",
+        ),
+        (
+            json!({}),
+            &[],
+            "source_read_at: only for a source sent by day",
+        ),
+        (
+            json!({"source_read_at": "absent"}),
+            by_day,
+            "source_read_at: is required, as the source is sent by day",
         ),
     ] {
         let sent = delivery(&with(changes.clone())).expect("accepted by itself");
-        let answer = match bill::against(&sent, &of_manifest(scope_keys)) {
+        let answer = match bill::against(&sent, &registration, &of_manifest(scope_keys)) {
             Ok(()) => "accepted".to_owned(),
             Err(refusal) => refusal.to_string(),
         };

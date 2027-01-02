@@ -19,7 +19,8 @@ use pulsus_costql::source::Registration;
 use pulsus_delivery::sources::SourceRow;
 
 use costql::{
-    Reply, SOURCES, Server, Statements, call, manifest, manifest_path, run, source, stored,
+    AGENT_ELEMENTS, Reply, SOURCES, Server, Statements, call, manifest, manifest_path, run, source,
+    stored, texts,
 };
 use live_db::ScopedDb;
 
@@ -80,9 +81,9 @@ async fn a_source_and_its_manifests() {
     // Two sources of t1, one of t2 and one without a tenant.
     let register =
         |headers: &[(&str, &str)], body: &str| call(port, "POST", SOURCES, headers, body);
-    let main_fields = r#""source_id":"gcp-main","account_scope":["01AB-23CD"],"expected_coverage":{"datasets":["CostAndUsage"],"within_hours":24},"currency_exponents":{"CREDITS":2}"#;
+    let main_fields = r#""source_id":"gcp-main","account_scope":["01AB-23CD"],"expected_coverage":{"datasets":["CostAndUsage"],"within_hours":24}"#;
     let main_body = format!("{{{main_fields}}}");
-    let reordered = r#"{ "currency_exponents": {"CREDITS": 2.0}, "expected_coverage": {"within_hours": 24, "datasets": ["CostAndUsage"]}, "account_scope": ["01AB-23CD"], "source_id": "gcp-main" }"#;
+    let reordered = r#"{ "expected_coverage": {"within_hours": 24.0, "datasets": ["CostAndUsage"]}, "account_scope": ["01AB-23CD"], "source_id": "gcp-main" }"#;
     let other = source("gcp-main", 48);
     let created = counted(
         register(&[t1, repeated_key], &main_body),
@@ -110,6 +111,14 @@ async fn a_source_and_its_manifests() {
         conflict.body,
         r#"{"status":"error","errorType":"conflict","error":"IDEMPOTENCY_CONFLICT: source gcp-main is registered with other content"}"#
     );
+
+    let of_decimals = format!(r#"{{{main_fields},"currency_exponents":{{"CREDITS":2}}}}"#);
+    let of_decimals = of_decimals.replace("gcp-main", "gcp-decimals");
+    let unknown = register(&[t1], &of_decimals);
+    assert_eq!(unknown.status, 400);
+    let error =
+        r#"{"status":"error","errorType":"bad_data","error":"currency_exponents: unknown field"}"#;
+    assert_eq!(unknown.body, error);
 
     let two_body = source("gcp-two", 24);
     let two = counted(
@@ -319,4 +328,56 @@ async fn a_key_has_one_row_for_good() {
             r#"{"status":"error","errorType":"unavailable","error":"SOURCE_UNAVAILABLE: two registrations stand under one key; send it again"}"#
         );
     }
+}
+
+/// T19. A source's second manifest may not say that its deliveries are for
+/// something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_changes() {
+    skip_unless_live!();
+    let port = 31_309;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_sources_it_changes"))
+        .await
+        .with_cost_tables()
+        .await;
+    let server = spawn(port, &database);
+    for tenant in ["t1", "t2"] {
+        server.with_source(tenant);
+    }
+    let put = |tenant: &str, version: u64, body: &str| {
+        let path = manifest_path("gcp-main", version);
+        call(port, "PUT", &path, &[("x-scope-orgid", tenant)], body)
+    };
+    let without_keys = |version| manifest(version, AGENT_ELEMENTS);
+    let refused = put("t1", 3, &without_keys(3));
+    assert_eq!(
+        (refused.status, refused.body.as_str()),
+        (
+            409,
+            r#"{"status":"error","errorType":"conflict","error":"VERSION_CONFLICT: scope_keys: must stay as in manifest 1; register a new source"}"#
+        )
+    );
+    let client = client(&database).await;
+    let versions = async |tenant: &str| {
+        let sql = format!(
+            "SELECT toString(mapping_version) AS s FROM {database}.cost_manifests \
+             WHERE tenant_id = '{tenant}' ORDER BY mapping_version"
+        );
+        texts(&client, &sql).await
+    };
+    assert_eq!(versions("t1").await, ["1"]);
+    // A number may be left out, and the newest may be sent again.
+    for status in [201, 200] {
+        assert_eq!(server.register_manifest("t1", "gcp-main", 3).status, status);
+    }
+    let below = put("t1", 2, &without_keys(2));
+    assert_eq!(
+        (below.status, below.body.as_str()),
+        (
+            409,
+            r#"{"status":"error","errorType":"conflict","error":"VERSION_CONFLICT: manifest 2 is below the newest, 3"}"#
+        )
+    );
+    assert_eq!(versions("t1").await, ["1", "3"]);
+    assert_eq!(versions("t2").await, ["1"]);
 }

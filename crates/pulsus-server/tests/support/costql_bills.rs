@@ -100,7 +100,7 @@ impl Bill {
                 unsupplied: Vec::new(),
                 resource_id: None,
                 conditions: Vec::new(),
-                account_scope: vec!["A".to_owned(), "B".to_owned()],
+                account_scope: ["A", "B", "C", "D"].map(str::to_owned).to_vec(),
                 first_row: row_count + 1,
                 row_count: lines,
                 stores_lines: false,
@@ -120,7 +120,8 @@ impl Bill {
         }
     }
 
-    /// Its create, for the scope of account A in November.
+    /// Its create, for the scope of account A in November, which is not sent
+    /// by day.
     pub fn delivery(&self, delivery_id: &str, sequence: &[u64]) -> Value {
         let sent = delivery(delivery_id, &self.content_hash, 1, self.per_part);
         let sums: Value = serde_json::from_str(&self.sums).expect("the sums");
@@ -131,7 +132,10 @@ impl Bill {
             "scope": ["A", "202611"],
             "sequence": sequence,
         });
-        with(&sent, counts)
+        let mut sent = with(&sent, counts);
+        let fields = sent.as_object_mut().expect("an object");
+        fields.remove("source_read_at");
+        sent
     }
 
     pub fn part_numbers(&self) -> Vec<u64> {
@@ -337,6 +341,7 @@ fn span(tenant: &str, [from, until]: Range) -> Span<'_> {
         dataset: DATASET,
         from: seconds(from),
         until: seconds(until),
+        epoch: u64::MAX,
     }
 }
 
@@ -535,6 +540,11 @@ impl Books<'_> {
             charged_until: dates.charged_until,
             billed_from: dates.billed_from,
             billed_until: dates.billed_until,
+            reported_account: String::new(),
+            day_begun: 0,
+            day_ended: 0,
+            known_until: 0,
+            caught_up: 0,
             arrived_at: 1_794_819_600_000,
             published_at: 1_794_819_600_000,
             claim_id: claim::new_claim_id().expect("random bits"),

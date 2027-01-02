@@ -180,7 +180,10 @@ impl OldBills<'_> {
         let november = "toDateTime('2026-11-01 00:00:00', 'UTC'), \
                         toDateTime('2026-12-01 00:00:00', 'UTC')";
         let values = format!(
-            "SELECT '{tenant}', {epoch}, 'gcp-main', 'CostAndUsage', ['{scope_key}'], {scope_key}, \
+            "(tenant_id, epoch, source_id, dataset, scope, scope_key, sequence, mapping_version, \
+             identity, attempt, batches, row_count, charged_from, charged_until, billed_from, \
+             billed_until, arrived_at, published_at, claim_id) \
+             SELECT '{tenant}', {epoch}, 'gcp-main', 'CostAndUsage', ['{scope_key}'], {scope_key}, \
              [{epoch}], 1, '{number}', 1, [{batches}], 1, {november}, {november}, {published}, \
              {published}, generateUUIDv4()::UInt128"
         );

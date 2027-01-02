@@ -1,52 +1,43 @@
-//! What a cost name asked through PromQL answers: one statement over the
-//! published lines, and exact money from its rows.
+//! What a cost name asked through PromQL answers: how far its sources have
+//! reported, one statement over the published lines, and exact money from
+//! its rows.
 //!
 //! | module | its one decision |
 //! |---|---|
 //! | [`registry`] | what a cost name and a label is |
 //! | [`question`] | which plan asks what, and what is refused |
-//! | [`grid`] | the windows and the times of a request |
-//! | [`render`] | the statement's text and its parameters |
+//! | [`grid`] | the windows and the times of a request, and what becomes of each |
+//! | [`render`] | the statements' texts and their parameters |
 //! | [`money`] | how money is rounded and printed |
+//! | [`notes`] | what an answer says beside its amounts |
 
 pub mod grid;
 pub mod money;
+pub mod notes;
 pub mod question;
 pub mod registry;
 pub mod render;
 #[cfg(test)]
 pub(crate) mod testing;
 
+use std::collections::BTreeSet;
+
+use notes::{Found, Notes};
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_delivery::errors::UNKNOWN_TABLE;
 use pulsus_delivery::kind::DataKind;
-use pulsus_promql::QueryPlan;
-use pulsus_promql::parser::Expr;
+use pulsus_language::answer::{Answer, Series};
+use pulsus_language::error::{LanguageError, is_not_readable};
+use pulsus_language::form;
+use pulsus_language::statement::Statement;
 use question::Question;
-use render::Statement;
 
-use crate::errors::CostError;
+use crate::coverage::{InScope, Limits, ReportedRow, Side, Source, SourceFilter, Tells};
+use crate::errors::{not_built, not_readable, overflow, too_many_rows, too_many_series};
 use crate::kind::CostQl;
 
 /// ClickHouse's error of `max_rows_to_read`.
 const TOO_MANY_ROWS: i32 = 158;
-
-/// ClickHouse's errors when a server of a shard lags, cannot be reached, or
-/// goes away during the read.
-const NOT_READABLE: [i32; 12] = [
-    32,  // ATTEMPT_TO_READ_AFTER_EOF
-    95,  // CANNOT_READ_FROM_SOCKET
-    96,  // CANNOT_WRITE_TO_SOCKET
-    198, // DNS_ERROR
-    209, // SOCKET_TIMEOUT
-    210, // NETWORK_ERROR
-    265, // NO_AVAILABLE_REPLICA
-    279, // ALL_CONNECTION_TRIES_FAILED
-    297, // SHARD_HAS_NO_CONNECTIONS
-    369, // ALL_REPLICAS_ARE_STALE
-    519, // NO_REMOTE_SHARD_AVAILABLE
-    904, // TOO_MANY_UNAVAILABLE_SHARDS
-];
 
 /// Where the bills are, and how much a query may take.
 #[derive(Debug, Clone)]
@@ -81,13 +72,23 @@ impl BillTables {
     }
 }
 
-/// A query that is accepted: its statement, and what becomes of the rows.
+/// A query that is accepted, before it is known how far its sources have
+/// reported.
+#[derive(Debug)]
+pub struct Asked {
+    question: Question,
+    tenant: String,
+    tables: BillTables,
+    sources: Statement,
+}
+
+/// A query's statement, and what becomes of the rows.
 #[derive(Debug)]
 pub struct Compiled {
     question: Question,
-    statement: Statement,
+    in_scope: InScope,
+    statement: Option<Statement>,
     most_series: u64,
-    most_rows_read: u64,
     /// The rows taken, each series' points by the number of their window.
     taken: Vec<TakenSeries>,
 }
@@ -95,148 +96,253 @@ pub struct Compiled {
 #[derive(Debug)]
 struct TakenSeries {
     labels: Vec<String>,
+    limits: Limits,
     points: Vec<(u64, i128)>,
+    /// The first window in which a line lacks the amount.
+    first_lacking: Option<u64>,
 }
 
-/// A series of an answer: its labels by name, and its points, each a time in
-/// Unix milliseconds and an amount as it is printed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Series {
-    pub labels: Vec<(String, String)>,
-    pub points: Vec<(i64, String)>,
-}
-
-/// What a query is answered.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Answer {
-    pub series: Vec<Series>,
-    /// What the language's member of the response holds.
-    pub facts: serde_json::Value,
-    /// What the response says beside the series.
-    pub infos: Vec<&'static str>,
-}
-
-/// The plan of a query with a cost name, and the parameters of its request
-/// that are CostQL's, as one statement.
-pub fn compile(
-    expr: &Expr,
-    plan: &QueryPlan,
-    parameters: &[(String, String)],
-    asking: &Asking<'_>,
-) -> Result<Compiled, CostError> {
-    let question = Question::new(expr, plan, parameters)?;
-    let statement = render::statement(&question, asking);
-    Ok(Compiled {
+/// A question about a cost name, or why it is refused.
+pub fn compile(asked: &form::Asked<'_>, tables: &BillTables) -> Result<Asked, LanguageError> {
+    let question = Question::new(asked)?;
+    let asking = Asking {
+        tenant: asked.tenant,
+        tables,
+    };
+    Ok(Asked {
+        sources: render::sources(&question, &asking),
         question,
-        statement,
-        most_series: asking.tables.most_series,
-        most_rows_read: asking.tables.most_rows_read,
-        taken: Vec::new(),
+        tenant: asked.tenant.to_owned(),
+        tables: tables.clone(),
     })
 }
 
-impl Compiled {
-    pub fn sql(&self) -> &str {
-        &self.statement.sql
+impl Asked {
+    /// How far each source of the tenant has reported.
+    pub fn sources(&self) -> &Statement {
+        &self.sources
     }
 
-    pub fn parameters(&self) -> &[(String, String)] {
-        &self.statement.parameters
+    /// The question at the limits that the rows of [`Asked::sources`] set.
+    pub fn compiled(&self, rows: &[ReportedRow]) -> Result<Compiled, LanguageError> {
+        let sources = rows.iter().map(Source::of).collect::<Result<Vec<_>, _>>()?;
+        let question = self.question.clone();
+        let filters: Vec<SourceFilter<'_>> = question
+            .filters
+            .iter()
+            .filter_map(|(label, operator, value)| {
+                Some((label.value.tells?, *operator, &value[..]))
+            })
+            .collect();
+        let labels: Vec<Option<Tells>> = question
+            .labels
+            .iter()
+            .map(|label| label.value.tells)
+            .collect();
+        let in_scope = InScope::new(sources, &filters, &labels);
+        let asking = Asking {
+            tenant: &self.tenant,
+            tables: &self.tables,
+        };
+        let epoch = rows.iter().map(|row| row.last_epoch).max();
+        let statement = in_scope
+            .figures()
+            .filter(|figures| {
+                let limits: BTreeSet<Limits> = figures.all().collect();
+                limits
+                    .into_iter()
+                    .any(|limits| question.grid.reaches(limits))
+            })
+            .map(|figures| {
+                let (first, last) = question.grid.span();
+                let earliest = figures.all().map(|limits| limits.from).min();
+                let latest = figures.all().map(|limits| limits.until).max();
+                let reported = render::Reported {
+                    epoch: epoch.unwrap_or_default(),
+                    from: first.max(earliest.unwrap_or_default()),
+                    until: last.min(latest.unwrap_or_default()),
+                    starts: figures.side(Side::Start, first, last),
+                    cutoffs: figures.side(Side::Cutoff, first, last),
+                    windows_from: figures.each(|limits| question.grid.reported(*limits).0),
+                    windows_until: figures.each(|limits| question.grid.reported(*limits).1),
+                };
+                render::costs(&question, &asking, &reported)
+            });
+        Ok(Compiled {
+            question,
+            in_scope,
+            statement,
+            most_series: self.tables.most_series,
+            taken: Vec::new(),
+        })
     }
 
-    /// Takes a row of the statement: a series' labels, and its points as the
-    /// numbers of their windows and their amounts. Says how many points of
-    /// the answer it makes.
-    pub fn take(
-        &mut self,
-        labels: Vec<String>,
-        points: Vec<(u64, String)>,
-    ) -> Result<u64, CostError> {
-        if self.taken.len() as u64 >= self.most_series {
-            return Err(CostError::TooManySeries(self.most_series));
-        }
-        let points = points
-            .into_iter()
-            .map(|(number, amount)| Some((number, money::units(&amount)?)))
-            .collect::<Option<Vec<_>>>()
-            .ok_or(CostError::Overflow)?;
-        let shown = self.question.grid.stamps.of_each_window();
-        let count = (points.len() as u64).saturating_mul(shown);
-        self.taken.push(TakenSeries { labels, points });
-        Ok(count)
+    /// How many rows either statement may read.
+    pub fn most_rows_read(&self) -> u64 {
+        self.tables.most_rows_read
     }
 
-    pub fn answer(self) -> Answer {
-        let question = &self.question;
-        Answer {
-            series: self
-                .taken
-                .into_iter()
-                .map(|taken| series(question, taken))
-                .collect(),
-            facts: serde_json::json!({"attribution": "charge_start"}),
-            infos: vec![
-                "published bills only: a day a provider has not reported yet is missing here, \
-                 not zero",
-            ],
-        }
-    }
-
-    /// What an error of ClickHouse means for this query; `None` for one that
-    /// every query is answered alike.
-    pub fn refusal(&self, code: i32) -> Option<CostError> {
+    /// What an error of ClickHouse means for either statement; `None` for one
+    /// that every query is answered alike.
+    pub fn refusal(&self, code: i32) -> Option<LanguageError> {
         match code {
-            UNKNOWN_TABLE => Some(CostError::NotBuilt),
-            TOO_MANY_ROWS => Some(CostError::TooManyRows(self.most_rows_read)),
-            _ if NOT_READABLE.contains(&code) => Some(CostError::NotReadable),
+            UNKNOWN_TABLE => Some(not_built()),
+            TOO_MANY_ROWS => Some(too_many_rows(self.tables.most_rows_read)),
+            _ if is_not_readable(code) => Some(not_readable()),
             _ => None,
         }
     }
 }
 
-/// A series as it is answered: an empty label is no label.
-fn series(question: &Question, mut taken: TakenSeries) -> Series {
-    let of_lines = || question.labels.iter().zip(&taken.labels);
+impl Compiled {
+    /// `None`: no charge can be in the answer.
+    pub fn statement(&self) -> Option<&Statement> {
+        self.statement.as_ref()
+    }
+
+    /// Takes a row of the statement: a series' labels, its points as the
+    /// numbers of their windows and their amounts, and the first window in
+    /// which a line lacks the amount. Says how many points of the answer it
+    /// makes.
+    pub fn take(
+        &mut self,
+        labels: Vec<String>,
+        points: Vec<(u64, String)>,
+        first_lacking: Option<u64>,
+    ) -> Result<u64, LanguageError> {
+        if self.taken.len() as u64 >= self.most_series {
+            return Err(too_many_series(self.most_series));
+        }
+        let limits = self.in_scope.of_series(&labels).unwrap_or(Limits::NONE);
+        let points = points
+            .into_iter()
+            .map(|(number, amount)| Some((number, money::units(&amount)?)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(overflow)?;
+        let of_each = self.question.grid.stamps.of_each_window();
+        let count = (points.len() as u64).saturating_mul(of_each);
+        self.taken.push(TakenSeries {
+            labels,
+            limits,
+            points,
+            first_lacking,
+        });
+        Ok(count)
+    }
+
+    /// `limit`: how many series it may have.
+    pub fn answer(mut self, limit: Option<usize>) -> Answer {
+        let taken = std::mem::take(&mut self.taken);
+        let question = &self.question;
+        let answered = taken.into_iter().map(|taken| answered(question, taken));
+        // One without a point is told of, and is no series of the answer.
+        let (mut shown, without): (Vec<Answered>, Vec<Answered>) =
+            answered.partition(|answered| !answered.series.points.is_empty());
+        shown.sort_by(|one, other| one.series.labels.cmp(&other.series.labels));
+        let most = limit.unwrap_or(usize::MAX);
+        let cut = shown.len() > most;
+        shown.truncate(most);
+
+        let told: Vec<Found<'_>> = shown.iter().chain(&without).map(Answered::found).collect();
+        let Notes { facts, warnings } = notes::notes(
+            self.in_scope.sources(),
+            &question.grid,
+            question.amount,
+            &told,
+            self.in_scope.of_all(),
+        );
+        Answer {
+            series: shown.into_iter().map(|answered| answered.series).collect(),
+            facts,
+            warnings,
+            cut,
+        }
+    }
+}
+
+/// A series as it is answered, and what is told of it.
+struct Answered {
+    series: Series,
+    limits: Limits,
+    /// The first time at which a line lacks the amount.
+    first_lacking: Option<i64>,
+}
+
+impl Answered {
+    fn found(&self) -> Found<'_> {
+        let labels = self.series.labels.iter();
+        Found {
+            labels: labels
+                .map(|(name, value)| (&name[..], &value[..]))
+                .collect(),
+            limits: self.limits,
+            first_lacking: self.first_lacking,
+            has_points: !self.series.points.is_empty(),
+        }
+    }
+}
+
+/// An empty label is no label.
+fn answered(question: &Question, taken: TakenSeries) -> Answered {
+    let TakenSeries {
+        labels,
+        limits,
+        mut points,
+        first_lacking,
+    } = taken;
+    let of_lines = || question.labels.iter().zip(&labels);
     let currency = of_lines()
-        .find(|(label, _)| label.is_currency())
+        .find(|(label, _)| registry::is_currency(label))
         .map_or("", |(_, value)| value);
-    taken.points.sort_unstable_by_key(|(number, _)| *number);
     let stamps = &question.grid.stamps;
-    let points = taken
-        .points
+    points.sort_unstable_by_key(|(number, _)| *number);
+    let first_lacking = first_lacking.and_then(|number| stamps.of_window(number).next());
+    let amounts = points
         .iter()
-        .flat_map(|(number, units)| {
-            let amount = money::print(*units, currency);
+        .map(|(number, units)| (number, money::print(*units, currency)))
+        .flat_map(|(number, amount)| {
             let times = stamps.of_window(*number);
             times.map(move |time| (time, amount.clone()))
-        })
-        .collect();
+        });
     let fixed = registry::LABELS
         .iter()
-        .filter_map(|label| Some((label, label.fixed(question.amount)?)));
-    Series {
-        labels: of_lines()
-            .map(|(label, value)| (*label, value.as_str()))
-            .chain(fixed)
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(label, value)| (label.name.to_owned(), value.to_owned()))
-            .collect(),
-        points,
+        .filter_map(|label| Some((label, label.value.fixed(question.amount)?)));
+    let mut shown: Vec<(String, String)> = of_lines()
+        .map(|(label, value)| (*label, value.as_str()))
+        .chain(fixed)
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(label, value)| (label.name.to_owned(), value.to_owned()))
+        .collect();
+    shown.sort_unstable();
+    Answered {
+        series: Series {
+            points: amounts.collect(),
+            labels: shown,
+        },
+        limits,
+        first_lacking,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{DAY, DECEMBER, Times, asking, planned, single};
+    use super::testing::{DAY, DECEMBER, Times, as_they_came, planned, single, to_ask};
     use super::*;
+    use crate::coverage::testing::{complete, day, four_sources};
 
-    fn compiled(query: &str, times: Times, most_series: u64) -> Compiled {
+    fn asked(query: &str, times: Times, most_series: u64) -> Asked {
         let (expr, plan) = planned(query, times);
         let tables = BillTables {
             most_series,
             ..single()
         };
-        compile(&expr, &plan, &[], &asking(&tables)).expect("it is accepted")
+        compile(&to_ask(&expr, &plan, &[]), &tables).expect("it is accepted")
+    }
+
+    /// Of a source whose costs count as they came.
+    fn compiled(query: &str, times: Times, most_series: u64) -> Compiled {
+        let asked = asked(query, times, most_series);
+        asked.compiled(&as_they_came()).expect("it reads")
     }
 
     fn take(
@@ -245,13 +351,14 @@ mod tests {
         points: &[(u64, &str)],
     ) -> Result<u64, String> {
         let labels = labels.iter().map(|value| (*value).to_owned()).collect();
-        let points = points
-            .iter()
-            .map(|(number, amount)| (*number, (*amount).to_owned()))
-            .collect();
+        let (lacking, with_amount): (Vec<_>, Vec<_>) =
+            points.iter().partition(|(_, amount)| *amount == "null");
+        let first_lacking = lacking.iter().map(|(number, _)| *number).min();
+        let with_amount = with_amount.into_iter();
+        let points = with_amount.map(|(number, amount)| (number, amount.to_owned()));
         compiled
-            .take(labels, points)
-            .map_err(|refused| refused.text())
+            .take(labels, points.collect(), first_lacking)
+            .map_err(|refused| refused.to_string())
     }
 
     fn series(labels: &[(&str, &str)], points: &[(i64, &str)]) -> Series {
@@ -261,10 +368,11 @@ mod tests {
             ("cost_kind", "money"),
         ];
         let labels = labels.iter().chain(&fixed);
+        let labels = labels.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+        let mut labels: Vec<(String, String)> = labels.collect();
+        labels.sort();
         Series {
-            labels: labels
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
+            labels,
             points: points
                 .iter()
                 .map(|(time, amount)| (*time, (*amount).to_owned()))
@@ -291,7 +399,7 @@ mod tests {
         let rows = [(19, "200"), (0, "-20"), (9, "130.012")];
         assert_eq!(take(&mut two, &GBP, &rows), Ok(3));
         assert_eq!(take(&mut two, &["", "JPY", "JPY"], &[(1, "1234")]), Ok(1));
-        let answer = two.answer();
+        let answer = two.answer(None);
         assert_eq!(
             answer.series,
             [
@@ -308,14 +416,14 @@ mod tests {
         );
         assert_eq!(
             answer.facts,
-            serde_json::json!({"attribution": "charge_start"})
+            concat!(
+                r#"{"attribution":"charge_start","complete_until":["#,
+                r#"{"source_id":"gcp-main","granularity":"day","from":null,"until":null}]}"#,
+            )
         );
         assert_eq!(
-            answer.infos,
-            [
-                "published bills only: a day a provider has not reported yet is missing here, not \
-                 zero"
-            ]
+            answer.warnings,
+            ["gcp-main does not state up to when it is complete; its costs can be missing"]
         );
 
         // One window for every time of a chart.
@@ -325,7 +433,7 @@ mod tests {
         let mut same = compiled(&fixed, three_points, 2);
         assert_eq!(take(&mut same, &GBP, &[(0, "330.012")]), Ok(3));
         let points = [0, 1, 2].map(|day| (DECEMBER + day * DAY, "330.01"));
-        assert_eq!(same.answer().series, [series(&of_gbp, &points)]);
+        assert_eq!(same.answer(None).series, [series(&of_gbp, &points)]);
 
         // One series more than may be.
         let mut three = compiled(BY_PROVIDER, chart, 2);
@@ -355,8 +463,8 @@ mod tests {
     /// T8, the errors of ClickHouse.
     #[test]
     fn what_an_error_of_the_database_means() {
-        let compiled = compiled(BY_PROVIDER, Times::instant(DECEMBER), 2);
-        let text = |code| compiled.refusal(code).map(|refused| refused.text());
+        let asked = asked(BY_PROVIDER, Times::instant(DECEMBER), 2);
+        let text = |code| asked.refusal(code).map(|refused| refused.to_string());
         assert_eq!(
             [60, 158, 369, 241].map(text),
             [
@@ -376,6 +484,209 @@ mod tests {
         let not_readable = text(369);
         for code in [32, 95, 96, 198, 209, 210, 265, 279, 297, 519, 904] {
             assert_eq!(text(code), not_readable, "{code}");
+        }
+    }
+
+    /// The member `unknown` of an answer: of each entry the account, the day
+    /// of its time counted from 1 November, and the reason.
+    fn unknown(answer: &Answer) -> Vec<(String, i64, String)> {
+        let facts: serde_json::Value = serde_json::from_str(&answer.facts).expect("JSON");
+        let entries = facts["unknown"].as_array().cloned().unwrap_or_default();
+        let entry = |entry: &serde_json::Value| {
+            let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+            let time = entry["t"].as_i64().expect("whole seconds") - i64::from(day(1, 0));
+            let account = text(&entry["labels"]["billing_account"]);
+            (account, time / (DAY / 1_000) + 1, text(&entry["reason"]))
+        };
+        entries.iter().map(entry).collect()
+    }
+
+    /// T10.
+    #[test]
+    fn rows_at_the_limits() {
+        let (late, early) = ("not_yet_reported", "incomplete_source");
+        let lacks = "basis_unavailable";
+        let entry =
+            |account: &str, day: i64, reason: &str| (account.to_owned(), day, reason.to_owned());
+        let by_account = "sum by (billing_account) (sum_over_time(costql:list[1d]))";
+        let ask = |times: Times, rows: &[ReportedRow]| {
+            let asked = asked(by_account, times, 9);
+            asked.compiled(rows).expect("it reads")
+        };
+        // 1 to 5 December; A is complete to the 2nd, 08:00. A null in a whole
+        // window, and in a shortened one.
+        let chart = Times::chart(DECEMBER, DECEMBER + 4 * DAY, DAY);
+        let mut of_four = ask(chart, &four_sources());
+        assert!(of_four.statement().is_some());
+        let of_a = [(0, "24"), (1, "1"), (2, "null")];
+        assert_eq!(take(&mut of_four, &["A", "GBP", "GBP"], &of_a), Ok(2));
+        let of_b = [(1, "1")];
+        assert_eq!(take(&mut of_four, &["B", "GBP", "GBP"], &of_b), Ok(1));
+        let of_c = [(4, "null")];
+        assert_eq!(take(&mut of_four, &["C", "USD", "USD"], &of_c), Ok(0));
+        let answer = of_four.answer(None);
+        let shown: Vec<_> = answer
+            .series
+            .iter()
+            .map(|series| series.points.clone())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                vec![
+                    (DECEMBER, "24.00".to_owned()),
+                    (DECEMBER + DAY, "1.00".to_owned())
+                ],
+                vec![(DECEMBER + DAY, "1.00".to_owned())],
+            ]
+        );
+        assert_eq!(
+            unknown(&answer),
+            [
+                entry("A", 33, lacks),
+                entry("A", 34, late),
+                entry("B", 33, late),
+                entry("C", 35, lacks),
+            ]
+        );
+
+        // All three reasons for one series.
+        let days = [complete("x", "A", "P", [day(3, 0), day(6, 0)])];
+        let first = i64::from(day(3, 0)) * 1_000;
+        let chart = Times::chart(first, first + 5 * DAY, DAY);
+        let mut of_one = ask(chart, &days);
+        let lacking = [(2, "null"), (3, "null")];
+        assert_eq!(take(&mut of_one, &["A", "GBP", "GBP"], &lacking), Ok(0));
+        let answer = of_one.answer(None);
+        assert_eq!(answer.series, []);
+        let expected = [
+            entry("A", 3, early),
+            entry("A", 5, lacks),
+            entry("A", 7, late),
+        ];
+        assert_eq!(unknown(&answer), expected);
+
+        // No rows: the limits of the whole scope.
+        let empty = ask(chart, &days);
+        assert!(empty.statement().is_some());
+        assert_eq!(
+            unknown(&empty.answer(None)),
+            [entry("", 3, early), entry("", 7, late)]
+        );
+
+        // Nothing to read: every window is outside, no source has delivered,
+        // or there is none.
+        let after = Times::instant(DECEMBER + 4 * DAY);
+        let outside = ask(after, &days);
+        assert!(outside.statement().is_none());
+        assert_eq!(unknown(&outside.answer(None)), [entry("", 35, late)]);
+        for rows in [&four_sources()[3..], &[]] {
+            let nothing = ask(after, rows);
+            assert!(nothing.statement().is_none());
+            assert_eq!(unknown(&nothing.answer(None)), []);
+        }
+
+        // One with nothing complete counts as it came, and holds nothing back.
+        let nothing_complete = ReportedRow {
+            first_reported: 0,
+            reported_to: 0,
+            ..complete("new", "E", "Q", [0, 0])
+        };
+        let main = four_sources().swap_remove(0);
+        let until = |rows: &[ReportedRow]| {
+            let sum = "sum(sum_over_time(costql:effective[30d]))";
+            let compiled = asked(sum, after, 9).compiled(rows).expect("it reads");
+            let statement = compiled.statement().expect("there is one");
+            let mut parameters = statement.parameters.iter();
+            let until = parameters.find(|(name, _)| name == "until");
+            until.expect("it is sent").1.clone()
+        };
+        let alone = std::slice::from_ref(&nothing_complete);
+        assert_eq!(until(alone), "2026-12-05 00:00:00");
+        assert_eq!(
+            until(&[nothing_complete.clone(), main]),
+            "2026-12-02 08:00:00"
+        );
+    }
+
+    /// The windows are then those of the whole scope, whether no line was
+    /// found or none with the amount.
+    #[test]
+    fn an_answer_without_a_point() {
+        let by_account = "sum by (billing_account) (sum_over_time(costql:list[84h]))";
+        let noon = Times::instant(DECEMBER + 2 * DAY + DAY / 2);
+        let of_a = [complete("x", "A", "P", [day(1, 0), day(32, 8)])];
+        let windows = r#""windows":[{"t":1796299200,"from":"2026-11-30T00:00:00Z","until":"2026-12-02T08:00:00Z"}]"#;
+        let without_rows = asked(by_account, noon, 9).compiled(&of_a);
+        let without_rows = without_rows.expect("it reads").answer(None);
+        assert!(
+            without_rows.facts.contains(windows),
+            "{}",
+            without_rows.facts
+        );
+        assert_eq!(unknown(&without_rows), []);
+
+        let lacking = asked(by_account, noon, 9).compiled(&of_a);
+        let mut lacking = lacking.expect("it reads");
+        assert_eq!(
+            take(&mut lacking, &["A", "GBP", "GBP"], &[(0, "null")]),
+            Ok(0)
+        );
+        let lacking = lacking.answer(None);
+        assert_eq!(lacking.series, []);
+        assert!(lacking.facts.contains(windows), "{}", lacking.facts);
+        let entry = ("A".to_owned(), 33, "basis_unavailable".to_owned());
+        assert_eq!(unknown(&lacking), [entry]);
+    }
+
+    /// What speaks of single series is that of the series that stay.
+    #[test]
+    fn a_limit_on_the_series() {
+        let by_account = "sum by (billing_account) (sum_over_time(costql:list[84h]))";
+        let noon = Times::instant(DECEMBER + 2 * DAY + DAY / 2);
+        let answer = |limit: Option<usize>| {
+            let asked = asked(by_account, noon, 9);
+            let mut of_four = asked.compiled(&four_sources()).expect("it reads");
+            for (account, currency, amount) in [
+                ("C", "USD", "3"),
+                ("B", "GBP", "2"),
+                ("A", "GBP", "1"),
+                ("D", "GBP", "null"),
+            ] {
+                let taken = take(&mut of_four, &[account, currency, currency], &[(0, amount)]);
+                assert!(taken.is_ok(), "{account}");
+            }
+            of_four.answer(limit)
+        };
+        let accounts = |answer: &Answer| -> Vec<String> {
+            let labels = answer
+                .series
+                .iter()
+                .map(|series| series.labels[0].1.clone());
+            labels.collect()
+        };
+        let until = |answer: &Answer| -> Vec<String> {
+            let facts: serde_json::Value = serde_json::from_str(&answer.facts).expect("JSON");
+            let windows = facts["windows"].as_array().cloned().unwrap_or_default();
+            let until = windows.iter().map(|window| window["until"].as_str());
+            until
+                .map(|time| time.unwrap_or_default().to_owned())
+                .collect()
+        };
+        let (of_a, of_b) = ("2026-12-02T08:00:00Z", "2026-12-02T00:00:00Z");
+        for (limit, shown, windows, cut) in [
+            (None, &["A", "B", "C"][..], &[of_b, of_a][..], false),
+            (Some(3), &["A", "B", "C"], &[of_b, of_a], false),
+            (Some(2), &["A", "B"], &[of_b, of_a], true),
+            (Some(1), &["A"], &[of_a], true),
+        ] {
+            let answer = answer(limit);
+            assert_eq!(accounts(&answer), shown, "{limit:?}");
+            assert_eq!(until(&answer), windows, "{limit:?}");
+            assert_eq!(answer.cut, cut, "{limit:?}");
+            // One without a point was never among them.
+            let of_d = ("D".to_owned(), 33, "basis_unavailable".to_owned());
+            assert_eq!(unknown(&answer), [of_d], "{limit:?}");
         }
     }
 }

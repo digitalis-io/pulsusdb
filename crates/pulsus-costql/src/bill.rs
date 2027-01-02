@@ -16,9 +16,10 @@ use pulsus_delivery::fields::{
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::coverage::{scope_of, time_of};
 use crate::focus::Dataset;
 use crate::kind::CostQl;
-use crate::source::Manifest;
+use crate::source::{Manifest, Registration};
 use crate::totals::{PLACES, Sum, Totals, TotalsRow};
 
 /// The two sums of each currency.
@@ -49,6 +50,7 @@ pub(crate) const FIELDS: &[Field] = &[
     required("control_totals", control_totals),
     optional("validate_only", true_or_false),
     optional("manifest", manifest),
+    optional("source_read_at", read_at),
     refused("source_failure", NOT_YET),
 ];
 
@@ -59,6 +61,8 @@ pub struct BillTerms {
     /// `None` when it is no text; then it is no manifest's either.
     pub focus_version: Option<String>,
     pub control_totals: Totals,
+    /// When its sender began to read the export, in Unix seconds.
+    pub source_read_at: Option<u32>,
 }
 
 /// A create's body.
@@ -74,12 +78,17 @@ pub(crate) fn terms(body: &Object) -> Terms<BillTerms> {
             dataset: text_of(body, "dataset"),
             focus_version: body["focus_version"].as_str().map(str::to_owned),
             control_totals: totals(&body["control_totals"]).unwrap_or_default(),
+            source_read_at: body.get("source_read_at").and_then(time_in),
         },
     }
 }
 
 /// Whether a bill is as its manifest says.
-pub(crate) fn against(delivery: &Delivery<CostQl>, manifest: &Manifest) -> Result<(), Refusal> {
+pub(crate) fn against(
+    delivery: &Delivery<CostQl>,
+    registration: &Registration,
+    manifest: &Manifest,
+) -> Result<(), Refusal> {
     let counts = [
         (
             "sequence",
@@ -91,7 +100,7 @@ pub(crate) fn against(delivery: &Delivery<CostQl>, manifest: &Manifest) -> Resul
             "scope",
             delivery.scope.len(),
             "scope_keys",
-            manifest.scope_keys,
+            manifest.scope_keys.as_ref().map(Vec::len),
         ),
     ];
     for (field, sent, named_by, named) in counts {
@@ -108,7 +117,13 @@ pub(crate) fn against(delivery: &Delivery<CostQl>, manifest: &Manifest) -> Resul
         );
         return Err(Refusal::new("focus_version", must));
     }
-    Ok(())
+    scope_of(&delivery.scope, manifest, registration)?;
+    let refuse = |must: &str| Err(Refusal::new("source_read_at", must));
+    match (manifest.by_day(), delivery.own.source_read_at) {
+        (true, None) => refuse("is required, as the source is sent by day"),
+        (false, Some(_)) => refuse("only for a source sent by day"),
+        _ => Ok(()),
+    }
 }
 
 // --- A bill as a whole ---
@@ -157,6 +172,17 @@ impl ShownSums {
 }
 
 // --- The checks ---
+
+fn time_in(value: &Value) -> Option<u32> {
+    time_of(value.as_str()?)
+}
+
+fn read_at(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match time_in(value) {
+        Some(_) => Ok(()),
+        None => place.refuse("must be a time in UTC such as 2026-12-02T06:05:00Z"),
+    }
+}
 
 /// The one correction style, so far.
 pub(crate) fn correction_style(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {

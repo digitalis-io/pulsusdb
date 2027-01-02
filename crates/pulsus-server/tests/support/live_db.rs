@@ -278,17 +278,13 @@ pub fn build_schema_blocking_with_retention(db: &str, retention_days: u32) {
 /// Adds the cost tables (issue #1043), which a schema has only when both of
 /// their retentions are given.
 pub async fn build_cost_tables(db: &str) {
-    build_cost_tables_keeping(db, OF_FIXED_MONTHS.revision_days).await;
+    build_cost_tables_of(db, OF_FIXED_MONTHS).await;
 }
 
-/// The same with this many days for a bill's replaced versions.
-pub async fn build_cost_tables_keeping(db: &str, revision_days: u32) {
-    let cost = pulsus_schema::DeliveryRetention {
-        revision_days,
-        ..OF_FIXED_MONTHS
-    };
+/// The same with these retentions.
+async fn build_cost_tables_of(db: &str, retention: pulsus_schema::DeliveryRetention) {
     let params = pulsus_schema::RenderCtx {
-        cost: Some(cost),
+        cost: Some(retention),
         ..pulsus_schema::RenderCtx::for_tests(db, SCHEMA_RETENTION_DAYS)
     };
     build_tables_of(db, &params, &["cost_", "focus_rows_"]).await;
@@ -411,9 +407,24 @@ impl ScopedDb {
         self
     }
 
-    /// The same with this many days for a bill's replaced versions.
+    /// The same with the cost tables, whose bills are kept for so many months.
+    pub async fn with_cost_tables_of(self, months: u32) -> Self {
+        let retention = pulsus_schema::DeliveryRetention {
+            months,
+            ..OF_FIXED_MONTHS
+        };
+        build_cost_tables_of(&self.name, retention).await;
+        self
+    }
+
+    /// The same with the cost tables, which keep a bill's replaced versions
+    /// for so many days.
     pub async fn with_cost_tables_keeping(self, revision_days: u32) -> Self {
-        build_cost_tables_keeping(&self.name, revision_days).await;
+        let retention = pulsus_schema::DeliveryRetention {
+            revision_days,
+            ..OF_FIXED_MONTHS
+        };
+        build_cost_tables_of(&self.name, retention).await;
         self
     }
 

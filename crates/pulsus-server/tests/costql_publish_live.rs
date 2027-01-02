@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 use costql::bill_lines::{BillLines, CHARGED, DECEMBER, Written};
 use costql::{
-    Server, Statements, agent_manifest, call, envelope, import_of, manifest, manifest_path, run,
+    AGENT_ELEMENTS, Server, Statements, call, envelope, import_of, manifest, manifest_path, run,
     source, texts, view, with, with_active,
 };
 use costql_bills::{
@@ -295,7 +295,7 @@ async fn the_hand_cases() {
     let server = spawn(port, &database);
     let reports = reports(&client, &database);
     for tenant in ["t1", "t2"] {
-        server.with_source(tenant);
+        server.with_sequence(tenant, "gcp-main", AGENT_ELEMENTS);
     }
     let of_t2 = Bill::of_pounds(&["7"]);
     let body = of_t2.delivery("DL17-1", &agent_sequence(1, 0, 4000));
@@ -319,7 +319,7 @@ async fn versions_of_a_manifest(server: &Server) {
         let body = manifest(version, elements);
         call(server.port, "PUT", &path, &headers, body).status
     };
-    let elements = r#""mapping_version","export_time_us","row_count""#;
+    let elements = AGENT_ELEMENTS;
     assert_eq!(put(1, elements), 201);
     let bill = Bill::of_pounds(&["100"]);
     let of_version = |name: &str, version, hour| {
@@ -391,7 +391,7 @@ async fn sequences_of_a_scope(server: &Server, reports: &Reports<'_>) {
             json!({"content_hash": "1".repeat(64)}),
         );
         if is_trial {
-            let trial = json!({"validate_only": true, "manifest": agent_manifest(1)});
+            let trial = json!({"validate_only": true, "manifest": manifest_of(1, AGENT_ELEMENTS)});
             wrong = with(&wrong, trial);
         }
         let import = ninety.send(server, "t1", &wrong);
@@ -403,8 +403,7 @@ async fn sequences_of_a_scope(server: &Server, reports: &Reports<'_>) {
     }
 
     // A second manifest; the first one's bill, and one of two elements.
-    let registered = server.register_manifest("t1", "gcp-main", 2);
-    assert_eq!(registered.status, 201, "{}", registered.body);
+    server.with_manifest("t1", "gcp-main", 2, AGENT_ELEMENTS);
     let again = server.create("t1", &second);
     assert_eq!((again.status, &again.body), (200, &published));
     let third = Bill::of_pounds(&["80"]);
@@ -458,7 +457,7 @@ async fn sequences_of_a_scope(server: &Server, reports: &Reports<'_>) {
     // DL22: a trial under version 3, and the bill itself under version 2.
     let trial = with(
         &of(&third, "DL22", [3, 7, 4200]),
-        json!({"validate_only": true, "manifest": agent_manifest(3)}),
+        json!({"validate_only": true, "manifest": manifest_of(3, AGENT_ELEMENTS)}),
     );
     let since = now_ms();
     let import = third.send(server, "t1", &trial);
@@ -544,7 +543,10 @@ async fn faulty_bills(server: &Server, reports: &Reports<'_>) {
     let attribution = "IncludesRequesterAttribution";
     let source_id = "gcp-requesters";
     assert_eq!(server.register("t1", &source(source_id, 24)).status, 201);
-    let declares = with(&agent_manifest(1), json!({"conditions": [attribution]}));
+    let declares = with(
+        &manifest_of(1, AGENT_ELEMENTS),
+        json!({"conditions": [attribution]}),
+    );
     let path = manifest_path(source_id, 1);
     let headers = [("x-scope-orgid", "t1")];
     let reply = call(server.port, "PUT", &path, &headers, declares.to_string());
@@ -1126,7 +1128,7 @@ async fn what_cannot_be_replayed() {
     let old = put_old_import(&client, "t1", &bill.delivery("old", &[1]), "").await;
     assert_eq!(server.import("t1", &old).status, 200);
     refused(&old, "failed", 1);
-    let trial = json!({"validate_only": true, "manifest": manifest_of_revisions()});
+    let trial = json!({"validate_only": true, "manifest": manifest_of(1, REVISION)});
     let trial = with(&bill.delivery("trial", &[1]), trial);
     let trial = bill.send(&server, "t1", &trial);
     assert_eq!(server.commit("t1", &trial).status, 202);
@@ -1176,6 +1178,7 @@ async fn what_cannot_be_replayed() {
     sent.assert_sent(&client, database.name()).await;
 }
 
-fn manifest_of_revisions() -> Value {
-    serde_json::from_str(&manifest(1, REVISION)).expect("a manifest")
+/// A manifest of a source that is not sent by day.
+fn manifest_of(version: u64, elements: &str) -> Value {
+    serde_json::from_str(&manifest(version, elements)).expect("a manifest")
 }

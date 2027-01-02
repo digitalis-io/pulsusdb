@@ -1442,6 +1442,13 @@ async fn a_comparison_of_too_many_series_is_ended() {
         text.contains("query stopped") && text.contains(&setting),
         "{text}"
     );
+    // The ended query is answered before its memory is given back, and until
+    // then any query is the one that holds the most. The server reads what it
+    // uses more often than this looks.
+    settled("the memory given back", Duration::from_secs(60), || {
+        std::thread::sleep(Duration::from_millis(200));
+        server.metric("pulsus_memory_used_bytes") < limit / 4 * 3
+    });
     let small = encoded(r#"compare(many{pod=~"pod-[0-9]"}, many{pod="pod-1"})"#);
     let small = Question::get(format!(
         "/api/v1/query?query={small}&time={}",

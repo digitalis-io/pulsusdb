@@ -166,8 +166,11 @@ pub enum QueryResult {
 pub struct ExactAnswer {
     /// Whether a range was asked for, and not one time.
     pub range: bool,
-    pub series: Vec<pulsus_costql::query::Series>,
+    /// As they are written: in the order of their labels.
+    pub series: Vec<pulsus_language::answer::Series>,
     pub language: &'static crate::languages::Language,
-    /// What the language's member of the response holds.
-    pub facts: serde_json::Value,
+    /// JSON: what the language's member of the response holds.
+    pub facts: String,
+    /// Whether `limit` has left series out.
+    pub cut: bool,
 }

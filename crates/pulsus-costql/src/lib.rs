@@ -8,6 +8,7 @@
 //! | [`kind`] | what a bill is, as a kind of data that is delivered |
 //! | [`focus`] | which columns a dataset has in a version |
 //! | [`source`] | what a registration and a manifest may say |
+//! | [`coverage`] | how far a source is complete, and which sources a figure can have |
 //! | [`bill`] | what a create has to say for Cost and Usage, and when a whole bill is as declared |
 //! | [`totals`] | how sums are added up, stored and shown |
 //! | [`part`] | what a part of a bill holds, and what is wrong with it |
@@ -19,6 +20,7 @@
 
 pub mod bill;
 pub mod catalogue;
+pub mod coverage;
 pub mod errors;
 pub mod focus;
 pub mod kind;

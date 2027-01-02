@@ -161,11 +161,40 @@ FROM (SELECT source_id, max(epoch) AS last_epoch, max(published) AS last_publica
 LEFT JOIN newest USING (source_id)
 ORDER BY source_id
 
+-- stmt: sources_reported
+WITH arrayFilter(account -> 1{accounts}, JSONExtract(registration, 'account_scope', 'Array(String)')) AS accounts,
+     if(for_all, 1, length(accounts)) AS wanted,
+     arrayFilter((day, same_day) -> day = same_day, deliveries, arrayResize(arraySlice(deliveries, wanted), length(deliveries), 0)) AS days,
+     arrayFirstIndex((day, place) -> day != days[1] + (place - 1) * 86400, days, arrayEnumerate(days)) AS gap_place
+SELECT source_id, registration, manifest, last_epoch, known_until,
+       if(empty(days), 0, days[1]) AS first_reported,
+       if(empty(days), 0, toUInt32(days[if(gap_place = 0, length(days) + 1, gap_place) - 1] + 86400)) AS reported_to,
+       if(gap_place = 0, 0, days[gap_place]) AS next_reported,
+       kept_from, if(has(caught_up, ''), [], arraySort(arrayExcept(accounts, caught_up))) AS awaited, slowest
+FROM (SELECT source_id, any(content) AS registration FROM {all_servers:cost_sources} WHERE tenant_id = {tenant:String} GROUP BY source_id) AS sources
+LEFT JOIN (SELECT source_id, argMax(content, mapping_version) AS manifest FROM {all_servers:cost_manifests} WHERE tenant_id = {tenant:String} GROUP BY source_id) AS manifests USING (source_id)
+LEFT JOIN (
+    SELECT source_id, max(newest_epoch) AS last_epoch, minIf(known, asked) AS known_until, max(account = '') AS for_all, groupArrayIf(account, caught) AS caught_up,
+           arraySort(arrayFlatten(groupArrayIf(account_days, asked))) AS deliveries,
+           if(maxIf(known, asked) = known_until, [], arraySort(arrayMap(feed -> feed.1, arrayFilter(feed -> feed.2 = known_until, groupArrayIf((account, known), asked))))) AS slowest
+    FROM (SELECT source_id, reported_account AS account, account = '' OR (1{accounts}) AS asked, max(epoch) AS newest_epoch, max(caught_up) AS caught, toUnixTimestamp(max(publications.known_until)) AS known,
+                 arrayIntersect(groupUniqArrayIf(toUnixTimestamp(day_begun), toUnixTimestamp(day_begun) != 0),
+                                groupUniqArrayIf(toUnixTimestamp(day_ended), toUnixTimestamp(day_ended) != 0)) AS account_days
+          FROM {all_servers:cost_publications} AS publications
+          WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
+          GROUP BY source_id, account) AS feeds
+    GROUP BY source_id) AS reports USING (source_id)
+CROSS JOIN (SELECT toUnixTimestamp(toDateTime(toStartOfMonth(now('UTC')), 'UTC') - toIntervalMonth(toUInt32(extract(comment, 'cost_retention_months=([0-9]+)')) - 1)) AS kept_from
+            FROM system.tables WHERE database = {database:String} AND name = 'cost_sources') AS kept
+WHERE 1{patterns}
+ORDER BY source_id
+SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0
+
 -- stmt: published_batches
 SELECT source_id, arrayJoin(newest_batches) AS batch_id
 FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batches
       FROM {all_servers:cost_publications}
-      WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
+      WHERE tenant_id = {tenant:String} AND dataset = {dataset:String} AND epoch <= {epoch:UInt64}
         AND {dates}_from < {until:DateTime('UTC')} AND {dates}_until > {from:DateTime('UTC')}
       GROUP BY scope_key)
 SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0

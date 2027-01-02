@@ -2,22 +2,21 @@
 //!
 //! Each object of a body has one list of its fields (`fields.rs`).
 
-use serde_json::Value;
-
 use pulsus_delivery::fields::{
     Field, NOT_YET, Object, Place, Refusal, SentFields, check_fields, checked_body, in_order,
     list_of_texts, optional, refused, required, text_of, texts_of, true_or_false, whole_number,
 };
 use pulsus_delivery::sources::source_id;
+use serde_json::Value;
 
 use crate::bill::correction_style;
+use crate::coverage::{BILL_KEYS, DAY_KEY};
 use crate::focus::{self, Dataset, Kind, Version};
 
 const REGISTRATION: &[Field] = &[
     required("source_id", source_id),
     required("account_scope", some_texts),
     required("expected_coverage", expected_coverage),
-    optional("currency_exponents", currency_exponents),
     refused(
         "retention_class",
         "not accepted yet; the deployment's two cost retention settings apply to every source",
@@ -52,7 +51,7 @@ const MANIFEST: &[Field] = &[
     refused("columns", NOT_YET),
     refused("extensions", NOT_YET),
     refused("delivery_mechanism", NOT_YET),
-    refused("time", NOT_YET),
+    optional("time", time),
     refused("financial_evidence", NOT_YET),
     refused("resources", NOT_YET),
     refused("features", NOT_YET),
@@ -71,6 +70,8 @@ pub struct Registration {
     pub source_id: String,
     /// The billing accounts whose lines it may send.
     pub account_scope: Vec<String>,
+    /// How long after an hour its charges are expected.
+    pub within_hours: u32,
     /// The SHA-256 of the body's canonical form.
     pub sha256: String,
     pub fields: SentFields,
@@ -82,6 +83,7 @@ impl Registration {
         Ok(Registration {
             source_id: text_of(&object, "source_id"),
             account_scope: texts_of(&object, "account_scope"),
+            within_hours: small_number(&object["expected_coverage"]["within_hours"]),
             sha256,
             fields: in_order(REGISTRATION, &object),
         })
@@ -98,19 +100,54 @@ pub struct Manifest {
     pub resource_id: Option<ResourceId>,
     /// The operating model conditions of FOCUS that it declares.
     pub conditions: Vec<String>,
-    /// How many texts a delivery's scope has, when it says so.
-    pub scope_keys: Option<usize>,
+    /// What the texts of a delivery's scope are, when it says so.
+    pub scope_keys: Option<Vec<String>>,
     /// How many numbers a delivery's sequence has.
     pub sequence_elements: usize,
+    pub granularity: Granularity,
+    /// How long after an hour the export has all of it, when it says so.
+    export_delay_hours: Option<u32>,
+    /// The providers it names.
+    named_providers: Option<Vec<String>>,
+    /// Whether its files can have others.
+    other_providers: bool,
     /// The SHA-256 of the body's canonical form.
     pub sha256: String,
     pub fields: SentFields,
+}
+
+/// By what a source's export is complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Granularity {
+    Hour,
+    Day,
+}
+
+impl Granularity {
+    const ALL: [(Granularity, &str, u32); 2] = [
+        (Granularity::Hour, "hour", 3_600),
+        (Granularity::Day, "day", 86_400),
+    ];
+
+    fn parse(text: &str) -> Option<Granularity> {
+        let found = Self::ALL.iter().find(|(_, name, _)| *name == text)?;
+        Some(found.0)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+
+    pub fn seconds(self) -> u32 {
+        Self::ALL[self as usize].2
+    }
 }
 
 impl Manifest {
     pub fn parse(body: &[u8]) -> Result<Manifest, Refusal> {
         let (object, sha256) = checked_body(MANIFEST, body)?;
         let focus_version = declared_version(&object)?;
+        let time = object.get("time");
         Ok(Manifest {
             mapping_version: object["mapping_version"].as_u64().unwrap_or_default(),
             focus_version,
@@ -126,15 +163,89 @@ impl Manifest {
             },
             resource_id: object.get("resource_id").and_then(read_resource_id),
             conditions: texts_of(&object, "conditions"),
-            scope_keys: object
-                .get("scope_keys")
-                .and_then(Value::as_array)
-                .map(Vec::len),
+            scope_keys: object.get("scope_keys").and_then(list_of_texts),
             sequence_elements: object["sequence_elements"].as_array().map_or(0, Vec::len),
+            granularity: time
+                .and_then(|time| Granularity::parse(time["granularity"].as_str()?))
+                .unwrap_or(Granularity::Day),
+            export_delay_hours: time.map(|time| small_number(&time["export_delay_hours"])),
+            named_providers: object.get("providers").and_then(list_of_texts),
+            other_providers: object.get("other_providers") == Some(&Value::Bool(true)),
             sha256,
             fields: in_order(MANIFEST, &object),
         })
     }
+
+    pub fn export_delay_hours(&self, registration: &Registration) -> u32 {
+        self.export_delay_hours.unwrap_or(registration.within_hours)
+    }
+
+    /// Whether each delivery is for one day of one bill.
+    pub fn by_day(&self) -> bool {
+        let has = |key: &str| self.scope_keys.iter().flatten().any(|name| name == key);
+        has(DAY_KEY) && BILL_KEYS.into_iter().any(has)
+    }
+
+    /// The providers that it names; `None` if a line can have any other.
+    fn only_providers(&self) -> Option<&[String]> {
+        let named = self.named_providers.as_deref();
+        named.filter(|_| !self.other_providers)
+    }
+
+    /// The providers its lines can have, the empty text for lines without
+    /// one; `None` for any.
+    pub fn providers(&self) -> Option<Vec<String>> {
+        let mut providers = self.only_providers()?.to_vec();
+        if self.can_lack_provider() {
+            providers.push(String::new());
+        }
+        Some(providers)
+    }
+
+    fn can_lack_provider(&self) -> bool {
+        let mut classes = self.unsupplied.iter();
+        classes.any(|class| class.column == PROVIDER)
+    }
+
+    /// Whether what the deliveries under `newest` are for stays so under this
+    /// one, which comes after it.
+    pub fn keeps_meaning_of(&self, newest: &Manifest) -> Result<(), Refusal> {
+        let as_in = format!("as in manifest {}", newest.mapping_version);
+        let refuse = |field: &str, must: String| Err(Refusal::new(field, must));
+        if self.scope_keys != newest.scope_keys {
+            let must = format!("must stay {as_in}; register a new source");
+            return refuse("scope_keys", must);
+        }
+        if self.granularity != newest.granularity {
+            let stays = newest.granularity.name();
+            let must = format!("must stay {stays}, {as_in}; register a new source");
+            return refuse("time.granularity", must);
+        }
+        match (newest.only_providers(), self.only_providers()) {
+            (None, Some(_)) => {
+                return refuse("providers", format!("must stay open to any, {as_in}"));
+            }
+            (Some(kept), Some(names)) => {
+                if let Some(lost) = kept.iter().find(|name| !names.contains(name)) {
+                    return refuse("providers", format!("must keep {lost}, {as_in}"));
+                }
+            }
+            (_, None) => {}
+        }
+        if newest.can_lack_provider() && !self.can_lack_provider() {
+            return refuse("unsupplied", format!("must keep {PROVIDER}, {as_in}"));
+        }
+        Ok(())
+    }
+}
+
+/// The column of a line's provider.
+const PROVIDER: &str = "ServiceProviderName";
+
+/// A whole number that was checked.
+fn small_number(value: &Value) -> u32 {
+    let number = value.as_u64().unwrap_or_default();
+    u32::try_from(number).unwrap_or(u32::MAX)
 }
 
 /// The lines on which the provider leaves `column` without a value: those
@@ -233,21 +344,44 @@ fn expected_coverage(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     }
 }
 
+const TIME: &[Field] = &[
+    required("granularity", granularity),
+    required("export_delay_hours", export_delay_hours),
+];
+
+/// Up to when a delivery's export is complete.
+fn time(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_object() {
+        Some(object)
+            if object.len() == 2
+                && object.contains_key("granularity")
+                && object.contains_key("export_delay_hours") =>
+        {
+            check_fields(TIME, object, &place.path, place.body)
+        }
+        _ => place.refuse("must be an object of granularity and export_delay_hours"),
+    }
+}
+
+fn granularity(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str().and_then(Granularity::parse) {
+        Some(_) => Ok(()),
+        None => place.refuse("must be hour or day"),
+    }
+}
+
+fn export_delay_hours(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_u64() {
+        Some(0..=8760) => Ok(()),
+        _ => place.refuse("must be a whole number from 0 to 8760"),
+    }
+}
+
 /// How long after an hour its charges are expected.
 fn within_hours(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value.as_u64() {
         Some(1..=8760) => Ok(()),
         _ => place.refuse("must be a whole number from 1 to 8760"),
-    }
-}
-
-fn currency_exponents(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    let whole = |exponent: &Value| matches!(exponent.as_u64(), Some(0..=12));
-    match value.as_object() {
-        Some(object) if !object.is_empty() && object.values().all(whole) => Ok(()),
-        _ => place.refuse(
-            "must be an object of one or more currencies, each with a whole number from 0 to 12",
-        ),
     }
 }
 
@@ -575,8 +709,6 @@ mod tests {
         let hours = |hours: Value| json!({"datasets": ["CostAndUsage"], "within_hours": hours});
         let one_or_more = "must be a list of one or more non-empty texts, none twice";
         let list = "must be a list of non-empty texts, none twice";
-        let currencies = "currency_exponents: must be an object of one or more currencies, \
-                          each with a whole number from 0 to 12";
         let in_hours = "expected_coverage.within_hours: must be a whole number from 1 to 8760";
         let source_id = format!("source_id: {SOURCE_ID_RULE}");
         let registrations: Vec<(&str, Value, String)> = vec![
@@ -670,19 +802,8 @@ mod tests {
             ),
             (
                 "currency_exponents",
-                json!({"CREDITS": 0, "TOKENS": 12}),
-                ACCEPTED.into(),
-            ),
-            ("currency_exponents", json!({}), currencies.into()),
-            (
-                "currency_exponents",
-                json!({"CREDITS": 13}),
-                currencies.into(),
-            ),
-            (
-                "currency_exponents",
-                json!({"CREDITS": -1}),
-                currencies.into(),
+                json!({"CREDITS": 2}),
+                "currency_exponents: unknown field".into(),
             ),
             (
                 "retention_class",
@@ -845,13 +966,40 @@ mod tests {
             "columns",
             "extensions",
             "delivery_mechanism",
-            "time",
             "financial_evidence",
             "resources",
             "features",
             "quantity_tiers",
         ] {
             manifests.push((name, json!({}), format!("{name}: not accepted yet")));
+        }
+
+        let times = "time: must be an object of granularity and export_delay_hours";
+        let delay = "time.export_delay_hours: must be a whole number from 0 to 8760";
+        let hourly = |delay: Value| json!({"granularity": "hour", "export_delay_hours": delay});
+        for (value, answer) in [
+            (hourly(json!(0)), ACCEPTED),
+            (hourly(json!(8760)), ACCEPTED),
+            (
+                json!({"granularity": "day", "export_delay_hours": 24}),
+                ACCEPTED,
+            ),
+            (json!({}), times),
+            (json!("hour"), times),
+            (json!({"granularity": "hour"}), times),
+            (
+                json!({"granularity": "hour", "export_delay_hours": 1, "zone": "UTC"}),
+                times,
+            ),
+            (
+                json!({"granularity": "month", "export_delay_hours": 1}),
+                "time.granularity: must be hour or day",
+            ),
+            (hourly(json!(-1)), delay),
+            (hourly(json!(8761)), delay),
+            (hourly(json!(1.5)), delay),
+        ] {
+            manifests.push(("time", value, answer.to_owned()));
         }
 
         let at = "unsupplied[0].rows[0][0]";
@@ -1037,13 +1185,13 @@ mod tests {
     fn a_body_reads_as_data_in_the_interfaces_order() {
         let sent = with(
             registration(),
-            "currency_exponents",
-            &json!({"CREDITS": 2.0}),
+            "expected_coverage",
+            &json!({"datasets": ["CostAndUsage"], "within_hours": 24.0}),
         );
         let registration = Registration::parse(&sent).expect("accepted");
         assert_eq!(
             serde_json::to_string(&registration.fields).expect("JSON"),
-            r#"{"source_id":"gcp-main","account_scope":["01AB-23CD"],"expected_coverage":{"datasets":["CostAndUsage"],"within_hours":24},"currency_exponents":{"CREDITS":2}}"#
+            r#"{"source_id":"gcp-main","account_scope":["01AB-23CD"],"expected_coverage":{"datasets":["CostAndUsage"],"within_hours":24}}"#
         );
 
         let agent = Manifest::parse(AGENT_MANIFEST.as_bytes()).expect("accepted");
@@ -1083,5 +1231,173 @@ mod tests {
                 ]],
             }]
         );
+    }
+
+    /// A manifest with these fields beside or in place of the agent's.
+    fn manifest_with(fields: Value) -> Manifest {
+        let mut body = manifest();
+        for (name, value) in fields.as_object().expect("an object") {
+            body[name] = value.clone();
+        }
+        Manifest::parse(body.to_string().as_bytes()).expect("accepted")
+    }
+
+    fn without_provider() -> Value {
+        json!([{"column": "ServiceProviderName", "rows": [[{"column": "ServiceName", "is": "null"}]]}])
+    }
+
+    /// T1: what the fields mean for a source's days and providers.
+    #[test]
+    fn what_a_manifest_says_of_its_source() {
+        let registration = json!({
+            "source_id": "gcp-main",
+            "account_scope": ["A"],
+            "expected_coverage": {"datasets": ["CostAndUsage"], "within_hours": 48},
+        });
+        let registration = Registration::parse(registration.to_string().as_bytes());
+        let registration = registration.expect("accepted");
+        let of_time = |fields: Value| {
+            let manifest = manifest_with(fields);
+            let delay = manifest.export_delay_hours(&registration);
+            (manifest.granularity, delay)
+        };
+        assert_eq!(of_time(json!({})), (Granularity::Day, 48));
+        let hourly = json!({"time": {"granularity": "hour", "export_delay_hours": 0}});
+        assert_eq!(of_time(hourly), (Granularity::Hour, 0));
+
+        let texts = |list: &[&str]| list.iter().map(|text| (*text).to_owned()).collect();
+        for (fields, providers) in [
+            (json!({}), None),
+            (json!({"providers": ["P"], "other_providers": true}), None),
+            (json!({"unsupplied": without_provider()}), None),
+            (json!({"providers": ["P", "Q"]}), Some(texts(&["P", "Q"]))),
+            (
+                json!({"providers": ["P"], "other_providers": false}),
+                Some(texts(&["P"])),
+            ),
+            (
+                json!({"providers": ["P"], "unsupplied": without_provider()}),
+                Some(texts(&["P", ""])),
+            ),
+            (
+                json!({
+                    "providers": ["P"],
+                    "unsupplied": when(json!({"column": "ServiceName", "is": "null"})),
+                }),
+                Some(texts(&["P"])),
+            ),
+        ] {
+            let manifest = manifest_with(fields.clone());
+            assert_eq!(manifest.providers(), providers, "{fields}");
+            let only = manifest.only_providers();
+            assert_eq!(only.is_some(), providers.is_some(), "{fields}");
+            let named = providers.iter().flatten().filter(|name| !name.is_empty());
+            assert!(named.eq(only.into_iter().flatten()), "{fields}");
+        }
+
+        for (keys, by_day) in [
+            (&["ChargePeriodStart", "invoice_month"][..], true),
+            (
+                &[
+                    "BillingAccountId",
+                    "BillingPeriodStart",
+                    "ChargePeriodStart",
+                ],
+                true,
+            ),
+            (&["ChargePeriodStart"], false),
+            (&["BillingAccountId", "invoice_month"], false),
+            (&["BillingPeriodStart"], false),
+        ] {
+            let manifest = manifest_with(json!({"scope_keys": keys}));
+            assert_eq!(manifest.by_day(), by_day, "{keys:?}");
+        }
+        assert!(!manifest_with(json!({})).by_day());
+    }
+
+    /// T19.
+    #[test]
+    fn a_manifest_keeps_its_meaning() {
+        let keys = "scope_keys: must stay as in manifest 1; register a new source";
+        let day = "time.granularity: must stay day, as in manifest 1; register a new source";
+        let any = "providers: must stay open to any, as in manifest 1";
+        let time = |granularity: &str, hours: u32| json!({"time": {"granularity": granularity, "export_delay_hours": hours}});
+        let cases: Vec<(Value, Value, &str)> = vec![
+            (json!({}), json!({}), ACCEPTED),
+            (
+                json!({"scope_keys": ["a", "b"]}),
+                json!({"scope_keys": ["a", "b"], "connector": "gcp"}),
+                ACCEPTED,
+            ),
+            (
+                json!({"scope_keys": ["a", "b"]}),
+                json!({"scope_keys": ["b", "a"]}),
+                keys,
+            ),
+            (json!({"scope_keys": ["a"]}), json!({}), keys),
+            (json!({}), json!({"scope_keys": ["a"]}), keys),
+            (json!({}), time("day", 1), ACCEPTED),
+            (time("day", 1), time("day", 48), ACCEPTED),
+            (json!({}), time("hour", 1), day),
+            (
+                time("hour", 1),
+                json!({}),
+                "time.granularity: must stay hour, as in manifest 1; register a new source",
+            ),
+            (
+                json!({"providers": ["AWS", "P"]}),
+                json!({"providers": ["Q", "P", "AWS"]}),
+                ACCEPTED,
+            ),
+            (
+                json!({"providers": ["P", "AWS"]}),
+                json!({"providers": ["P"]}),
+                "providers: must keep AWS, as in manifest 1",
+            ),
+            (json!({"providers": ["P"]}), json!({}), ACCEPTED),
+            (
+                json!({"providers": ["P"]}),
+                json!({"providers": [], "other_providers": true}),
+                ACCEPTED,
+            ),
+            (json!({}), json!({"providers": ["P"]}), any),
+            (
+                json!({"providers": ["P"], "other_providers": true}),
+                json!({"providers": ["P"]}),
+                any,
+            ),
+            (
+                json!({}),
+                json!({"unsupplied": without_provider()}),
+                ACCEPTED,
+            ),
+            (
+                json!({"unsupplied": without_provider()}),
+                json!({"unsupplied": [{"column": "ServiceProviderName",
+                    "rows": [[{"column": "x_a", "is": "null"}]]}]}),
+                ACCEPTED,
+            ),
+            (
+                json!({"unsupplied": without_provider()}),
+                json!({}),
+                "unsupplied: must keep ServiceProviderName, as in manifest 1",
+            ),
+            (
+                json!({"unsupplied": when(json!({"column": "ServiceName", "is": "null"}))}),
+                json!({}),
+                ACCEPTED,
+            ),
+            // The first that applies is the answer.
+            (
+                json!({"providers": ["P"], "unsupplied": without_provider()}),
+                json!({"scope_keys": ["a"], "providers": []}),
+                keys,
+            ),
+        ];
+        for (newest, mut next, answer) in cases {
+            next["mapping_version"] = json!(3);
+            let kept = manifest_with(next.clone()).keeps_meaning_of(&manifest_with(newest.clone()));
+            assert_eq!(text(kept), answer, "{newest}, then {next}");
+        }
     }
 }

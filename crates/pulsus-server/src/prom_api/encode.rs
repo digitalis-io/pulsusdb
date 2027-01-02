@@ -39,7 +39,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Serialize;
 
-use pulsus_costql::query::Series as ExactSeries;
+use pulsus_language::answer::Series as ExactSeries;
 use pulsus_read::{
     ExemplarSeries, ExplainStage, HistMatrixSeries, HistOrFloat, HistVectorSample, MatrixSeries,
     MetricMeta, PlanExplain, QueryResult, TsdbStatus, VectorSample,
@@ -126,14 +126,14 @@ fn json_response(body: Body) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn json_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// [`json_string`] appended to `out` (issue #795), through the same
 /// serializer.
-fn push_json_string(out: &mut Vec<u8>, s: &str) {
-    serde_json::to_writer(&mut *out, s).expect("a str always serialises");
+fn push_json_string(out: &mut Vec<u8>, text: &str) {
+    serde_json::to_writer(&mut *out, text).expect("a str always serialises");
 }
 
 fn labels_object_json(labels: &[(String, String)]) -> String {
@@ -498,9 +498,9 @@ pub(crate) fn explain_only_response(
 }
 
 fn explain_suffix(mut suffix: String, explain: Option<&PlanExplain>) -> String {
-    if let Some(e) = explain {
+    if let Some(explain) = explain {
         suffix.push_str(",\"explain\":");
-        suffix.push_str(&explain_json(e));
+        suffix.push_str(&explain_json(explain));
     }
     suffix
 }
@@ -818,15 +818,8 @@ pub(crate) fn query_response_annotated(
             items.sort_by(|a, b| a.labels.cmp(&b.labels));
             cut_to(items, n)
         }
-        (QueryResult::Exact(answer), limit) => {
-            for series in &mut answer.series {
-                series.labels.sort();
-            }
-            answer
-                .series
-                .sort_by(|one, other| one.labels.cmp(&other.labels));
-            limit.is_some_and(|n| cut_to(&mut answer.series, n))
-        }
+        // The language has cut it, since what it says follows its series.
+        (QueryResult::Exact(answer), _) => answer.cut,
         _ => false,
     };
     let mut annotations = annotations;
@@ -1642,7 +1635,7 @@ mod tests {
 
     // -- an answer of exact amounts ------------------------------------
 
-    use pulsus_costql::query::Series;
+    use pulsus_language::answer::Series;
     use pulsus_read::ExactAnswer;
     use pulsus_read::languages::{LANGUAGES, Language};
 
@@ -1651,7 +1644,7 @@ mod tests {
     /// 1 December 2026, in Unix milliseconds.
     const DECEMBER: i64 = 1_796_083_200_000;
 
-    /// A series of an exact answer, its labels in the order of a statement.
+    /// A series of an exact answer.
     fn exact_series(provider: &str, currency: &str, points: &[(i64, &str)]) -> Series {
         let labels = [
             ("provider", provider),
@@ -1661,11 +1654,10 @@ mod tests {
             ("cost_origin", "provider"),
             ("cost_kind", "money"),
         ];
+        let mut labels = labels.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        labels.sort();
         Series {
-            labels: labels
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
+            labels: labels.to_vec(),
             points: points
                 .iter()
                 .map(|(time, amount)| (*time, (*amount).to_owned()))
@@ -1679,14 +1671,10 @@ mod tests {
         )
     }
 
-    async fn exact_body(
-        answer: ExactAnswer,
-        limit: Option<usize>,
-        explain: Option<PlanExplain>,
-    ) -> String {
+    async fn exact_body(answer: ExactAnswer, explain: Option<PlanExplain>) -> String {
         let mut annotations = pulsus_promql::Annotations::new();
-        annotations.plain_info(REPORTED);
-        let shape = shape(false, limit);
+        annotations.plain_warning(REPORTED);
+        let shape = shape(false, None);
         let result = QueryResult::Exact(answer);
         let response =
             query_response_annotated(result, explain, DECEMBER, "up", annotations, shape);
@@ -1700,9 +1688,10 @@ mod tests {
             range,
             series,
             language: &LANGUAGES[0],
-            facts: serde_json::json!({"attribution": "charge_start"}),
+            facts: r#"{"attribution":"charge_start"}"#.to_owned(),
+            cut: false,
         };
-        let infos = format!(r#""infos":["{REPORTED}"]"#);
+        let warnings = format!(r#""warnings":["{REPORTED}"]"#);
         let cost = r#""cost":{"attribution":"charge_start"}"#;
         let vector = r#"{"status":"success","data":{"resultType":"vector","result":["#;
         let pounds = exact_series("GCP", "GBP", &[(DECEMBER, "330.01")]);
@@ -1711,41 +1700,29 @@ mod tests {
             exact_metric("GCP", "GBP")
         );
 
-        let body = exact_body(answer(false, vec![pounds.clone()]), None, None).await;
-        assert_eq!(body, format!("{vector}{of_pounds}]}},{infos},{cost}}}"));
+        let body = exact_body(answer(false, vec![pounds.clone()]), None).await;
+        assert_eq!(body, format!("{vector}{of_pounds}]}},{warnings},{cost}}}"));
 
-        // By their labels, and the first of them at a limit of one.
-        let three = || {
-            let amounts = [("AWS", "USD", "30.50"), ("AWS", "JPY", "1234")];
-            let others = amounts.map(|(provider, currency, amount)| {
-                exact_series(provider, currency, &[(DECEMBER, amount)])
-            });
-            [&others[..], std::slice::from_ref(&pounds)].concat()
-        };
-        let body = exact_body(answer(false, three()), None, None).await;
+        // In their order, and with a word of those that a limit has left out.
+        let yen = exact_series("AWS", "JPY", &[(DECEMBER, "1234")]);
         let of_yen = format!(
             r#"{}"value":[1796083200,"1234"]}}"#,
             exact_metric("AWS", "JPY")
         );
-        let of_dollars = format!(
-            r#"{}"value":[1796083200,"30.50"]}}"#,
-            exact_metric("AWS", "USD")
-        );
+        let both = ExactAnswer {
+            cut: true,
+            ..answer(false, vec![yen, pounds.clone()])
+        };
+        let body = exact_body(both, None).await;
+        let with_word = format!(r#""warnings":["{REPORTED}","results truncated due to limit"]"#);
         assert_eq!(
             body,
-            format!("{vector}{of_pounds},{of_yen},{of_dollars}]}},{infos},{cost}}}")
-        );
-        let body = exact_body(answer(false, three()), Some(1), None).await;
-        let warnings = r#""warnings":["results truncated due to limit"]"#;
-        assert_eq!(
-            body,
-            format!("{vector}{of_pounds}]}},{warnings},{infos},{cost}}}")
+            format!("{vector}{of_yen},{of_pounds}]}},{with_word},{cost}}}")
         );
 
         // A chart of two.
         let day = 86_400_000;
         let chart = vec![
-            exact_series("AWS", "JPY", &[(DECEMBER - 29 * day, "1234")]),
             exact_series(
                 "GCP",
                 "GBP",
@@ -1754,26 +1731,65 @@ mod tests {
                     (DECEMBER - 10 * day, "200.00"),
                 ],
             ),
+            exact_series("AWS", "JPY", &[(DECEMBER - 29 * day, "1234")]),
         ];
-        let body = exact_body(answer(true, chart), None, None).await;
+        let body = exact_body(answer(true, chart), None).await;
         let pounds_of = exact_metric("GCP", "GBP");
         let yen_of = exact_metric("AWS", "JPY");
         assert_eq!(
             body,
             format!(
-                r#"{{"status":"success","data":{{"resultType":"matrix","result":[{pounds_of}"values":[[1794355200,"130.01"],[1795219200,"200.00"]]}},{yen_of}"values":[[1793577600,"1234"]]}}]}},{infos},{cost}}}"#
+                r#"{{"status":"success","data":{{"resultType":"matrix","result":[{pounds_of}"values":[[1794355200,"130.01"],[1795219200,"200.00"]]}},{yen_of}"values":[[1793577600,"1234"]]}}]}},{warnings},{cost}}}"#
             )
         );
 
-        let body = exact_body(answer(false, Vec::new()), None, None).await;
-        assert_eq!(body, format!("{vector}]}},{infos},{cost}}}"));
+        let body = exact_body(answer(false, Vec::new()), None).await;
+        assert_eq!(body, format!("{vector}]}},{warnings},{cost}}}"));
+
+        // What is said of the sources stands as it was written.
+        let noon = DECEMBER + 2 * day + day / 2;
+        let mut of_account = exact_series("", "GBP", &[(noon, "56.00")]);
+        of_account.labels.retain(|(name, _)| name != "provider");
+        let account = ("billing_account".to_owned(), "A".to_owned());
+        of_account.labels.insert(0, account);
+        let facts = concat!(
+            r#"{"attribution":"charge_start","complete_until":["#,
+            r#"{"source_id":"gcp-main","granularity":"hour","#,
+            r#""from":"2026-11-02T00:00:00Z","until":"2026-12-02T08:00:00Z"}],"#,
+            r#""windows":[{"t":1796299200,"#,
+            r#""from":"2026-11-30T00:00:00Z","until":"2026-12-02T08:00:00Z"}]}"#,
+        );
+        let of_four = ExactAnswer {
+            facts: facts.to_owned(),
+            ..answer(false, vec![of_account])
+        };
+        let mut annotations = pulsus_promql::Annotations::new();
+        annotations.plain_warning("data complete to 2026-12-02T08:00:00Z (gcp-main)");
+        let result = QueryResult::Exact(of_four);
+        let response =
+            query_response_annotated(result, None, noon, "up", annotations, shape(false, None));
+        assert_eq!(
+            body_string(response).await,
+            concat!(
+                r#"{"status":"success","data":{"resultType":"vector","result":["#,
+                r#"{"metric":{"billing_account":"A","billing_currency":"GBP","#,
+                r#""cost_basis":"effective","cost_kind":"money","cost_origin":"provider","#,
+                r#""currency":"GBP"},"value":[1796299200,"56.00"]}]},"#,
+                r#""warnings":["data complete to 2026-12-02T08:00:00Z (gcp-main)"],"#,
+                r#""cost":{"attribution":"charge_start","complete_until":["#,
+                r#"{"source_id":"gcp-main","granularity":"hour","#,
+                r#""from":"2026-11-02T00:00:00Z","until":"2026-12-02T08:00:00Z"}],"#,
+                r#""windows":[{"t":1796299200,"#,
+                r#""from":"2026-11-30T00:00:00Z","until":"2026-12-02T08:00:00Z"}]}}"#,
+            )
+        );
 
         // With an explain, and of another language.
         static OTHER: Language = Language {
             prefix: "test:",
             parameters: "test_",
             member: "test",
-            compile: pulsus_costql::query::compile,
+            answer: LANGUAGES[0].answer,
         };
         let other = ExactAnswer {
             language: &OTHER,
@@ -1783,11 +1799,11 @@ mod tests {
         explain.push("test", "SELECT 1", Some("tenant = t1".to_owned()));
         let shown = explain_json(&explain);
         assert!(shown.contains(r#""name":"test""#), "{shown}");
-        let body = exact_body(other, None, Some(explain)).await;
+        let body = exact_body(other, Some(explain)).await;
         let member = r#""test":{"attribution":"charge_start"}"#;
         assert_eq!(
             body,
-            format!("{vector}{of_pounds}],\"explain\":{shown}}},{infos},{member}}}")
+            format!("{vector}{of_pounds}],\"explain\":{shown}}},{warnings},{member}}}")
         );
     }
 
@@ -1801,8 +1817,8 @@ mod tests {
         }
     }
 
-    fn lbl(v: &str) -> Vec<(String, String)> {
-        vec![("i".to_string(), v.to_string())]
+    fn lbl(value: &str) -> Vec<(String, String)> {
+        vec![("i".to_string(), value.to_string())]
     }
 
     /// The three results E1 truncates, labelled `c`, `a`, `b` in that order.
@@ -3007,8 +3023,8 @@ mod tests {
             bits.wrapping_mul(0x2545_F491_4F6C_DD1D)
         }
 
-        fn below(&mut self, n: u64) -> usize {
-            (self.next() % n) as usize
+        fn below(&mut self, limit: u64) -> usize {
+            (self.next() % limit) as usize
         }
     }
 
@@ -3040,9 +3056,9 @@ mod tests {
     /// patterns.
     fn prom_float_inputs() -> Vec<f64> {
         let mut values: Vec<f64> = PROM_FLOAT_NAMED.to_vec();
-        for k in -324..=308 {
-            let p: f64 = format!("1e{k}").parse().expect("a power of ten");
-            values.extend([p, p.next_up(), p.next_down()]);
+        for exponent in -324..=308 {
+            let power: f64 = format!("1e{exponent}").parse().expect("a power of ten");
+            values.extend([power, power.next_up(), power.next_down()]);
         }
         values.extend((0..=100_000).map(f64::from));
         let mut rng = XorShift::new();
@@ -3129,9 +3145,9 @@ mod tests {
     #[test]
     fn a_finite_sample_value_parses_back_to_its_bits() {
         let mut values: Vec<f64> = Vec::new();
-        for k in -324..=308 {
-            let p: f64 = format!("1e{k}").parse().expect("a power of ten");
-            values.extend([p, p.next_up(), p.next_down()]);
+        for exponent in -324..=308 {
+            let power: f64 = format!("1e{exponent}").parse().expect("a power of ten");
+            values.extend([power, power.next_up(), power.next_down()]);
         }
         for edge in [1e-5_f64, 1e16] {
             let (mut up, mut down) = (edge, edge);
@@ -3193,9 +3209,9 @@ mod tests {
     fn ordinary_sample_values_keep_todays_text() {
         let mut rng = XorShift::new();
         for _ in 0..2_500_000 {
-            let m = (rng.next() >> 11) as f64;
-            let v = if rng.next() & 1 == 0 { m } else { -m };
-            assert_eq!(sample_text(v), prom_float(v), "integer {v:e}");
+            let size = (rng.next() >> 11) as f64;
+            let value = if rng.next() & 1 == 0 { size } else { -size };
+            assert_eq!(sample_text(value), prom_float(value), "integer {value:e}");
         }
         for _ in 0..2_500_000 {
             let digits = 1 + rng.below(15) as i32;
@@ -3260,9 +3276,9 @@ mod tests {
             pairs(&[("aB", "1"), ("a_b", "2"), ("a", "3")]),
         ];
         for &name in LABEL_STRINGS {
-            for &v in LABEL_STRINGS {
-                inputs.push(pairs(&[(name, v)]));
-                inputs.push(pairs(&[("job", v), (name, "x")]));
+            for &value in LABEL_STRINGS {
+                inputs.push(pairs(&[(name, value)]));
+                inputs.push(pairs(&[("job", value), (name, "x")]));
             }
         }
         for labels in inputs {
@@ -3278,9 +3294,9 @@ mod tests {
     fn random_labels(rng: &mut XorShift) -> Vec<(String, String)> {
         (0..rng.below(5))
             .map(|_| {
-                let k = LABEL_STRINGS[rng.below(LABEL_STRINGS.len() as u64)];
-                let v = LABEL_STRINGS[rng.below(LABEL_STRINGS.len() as u64)];
-                (k.to_string(), v.to_string())
+                let name = LABEL_STRINGS[rng.below(LABEL_STRINGS.len() as u64)];
+                let value = LABEL_STRINGS[rng.below(LABEL_STRINGS.len() as u64)];
+                (name.to_string(), value.to_string())
             })
             .collect()
     }

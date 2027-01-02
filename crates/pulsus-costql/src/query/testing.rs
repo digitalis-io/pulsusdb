@@ -1,10 +1,13 @@
 //! Queries as a request's handler has them, for the tests of this folder.
 
+use pulsus_language::form::Asked;
 use pulsus_promql::QueryPlan;
 use pulsus_promql::parser::Expr;
 use pulsus_promql::plan::{DEFAULT_LOOKBACK_MS, PlanParams};
 
-use super::{Asking, BillTables};
+use super::BillTables;
+use crate::coverage::ReportedRow;
+use crate::coverage::testing::source;
 
 /// 1 December 2026, in Unix milliseconds.
 pub const DECEMBER: i64 = 1_796_083_200_000;
@@ -51,9 +54,26 @@ pub fn single() -> BillTables {
     }
 }
 
-pub fn asking(tables: &BillTables) -> Asking<'_> {
-    Asking {
+pub fn to_ask<'a>(
+    expr: &'a Expr,
+    plan: &'a QueryPlan,
+    parameters: &'a [(String, String)],
+) -> Asked<'a> {
+    Asked {
+        expr,
+        plan,
+        parameters,
         tenant: "t1",
-        tables,
+        now_ms: DECEMBER,
+        most_series: None,
     }
+}
+
+/// How far the sources have reported when nothing is held back: one source
+/// that is not sent by day, and can have any provider.
+pub fn as_they_came() -> Vec<ReportedRow> {
+    vec![ReportedRow {
+        last_epoch: 12,
+        ..source("gcp-main", &["A"], serde_json::json!({}))
+    }]
 }
