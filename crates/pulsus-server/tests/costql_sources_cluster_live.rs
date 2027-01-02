@@ -255,7 +255,9 @@ async fn a_lost_answer() {
             // after each lost connection, so the next order starts after it.
             let lost: fn(&LossyProxy, &str) = match order.fault {
                 Fault::LoseAnswer => LossyProxy::wait_answered,
-                Fault::LoseInsert | Fault::HoldBack | Fault::Delay => LossyProxy::wait_arrived,
+                Fault::LoseInsert | Fault::HoldBack | Fault::Delay | Fault::Refuse(_) => {
+                    LossyProxy::wait_arrived
+                }
             };
             scope.spawn(move || {
                 let source_id = order.source_id;

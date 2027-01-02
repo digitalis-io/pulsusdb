@@ -256,7 +256,7 @@ pub(crate) mod tests {
     use crate::fields::{
         Place, checked_body, in_order, optional, required, text_of, true_or_false, whole_number,
     };
-    use crate::import::{EXPIRED, ImportState, ImportView, Quarantine, due_to_expire};
+    use crate::import::{EXPIRED, ImportState, ImportView, Quarantine, due_to_expire, ends};
     use crate::part::{Faults, LinesTable};
     use crate::publications::{self, NewestEpoch};
     use crate::publish::{Next, may_follow, next, of_scope};
@@ -949,6 +949,14 @@ pub(crate) mod tests {
             let view = shown(&import, &cats);
             assert_eq!(view["state"], "receiving");
             assert_eq!(view.get("control_totals"), None);
+        }
+
+        /// T1.
+        #[test]
+        fn has_an_end_of_its_own() {
+            let of_every_kind = ["expired", "failed", "stale_sequence", "sequence_conflict"];
+            let expected = of_every_kind.into_iter().chain(["already_said"]);
+            assert_eq!(ends::<Note>(), expected.collect::<Vec<_>>());
         }
 
         #[test]

@@ -19,7 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
 use super::checking::Committed;
-use super::receive::now;
+use super::receive::now_ms;
 
 /// How long the lines are waited for, and how long one tenant's other
 /// publications; and how often the lines are counted.
@@ -250,10 +250,6 @@ async fn record<Kind: DataKind>(
     let step = (attempt.next_step(), outcome, Vec::new());
     let step = take_step(client, tables, tenant, identity, attempt, step, now_ms()).await?;
     Ok(Some(step.outcome))
-}
-
-fn now_ms() -> i64 {
-    now().as_millis() as i64
 }
 
 #[cfg(test)]

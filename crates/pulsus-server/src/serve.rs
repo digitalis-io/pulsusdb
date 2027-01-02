@@ -17,10 +17,12 @@ use std::time::Duration;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use pulsus_clickhouse::{Attempt, ChClient, ChError, ChPool, run_read_request, spawn_reprobe_loop};
 use pulsus_config::{Config, LogLevel, Mode};
+use pulsus_costql::kind::CostQl;
 use pulsus_read::LabelCache;
 use pulsus_recent::peer::{PeerConfig, Peers, client_tls};
 use pulsus_recent::promql::{EXPIRY_EVERY, PromqlStore, StoreConfig};
 use pulsus_schema::{NameCatalogue, REQUIRED_SERVER_NAMES, SchemaError};
+use pulsus_write::ingest::delivery::removing::{Times, spawn_removal};
 use pulsus_write::{LogWriter, MetricWriter, ProfileWriter, TraceWriter};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -35,6 +37,7 @@ use crate::chconfig::{
     conn_config_from, consistency_from, metric_writer_tables_from, profile_writer_tables_from,
     read_schema_retention, trace_writer_tables_from, writer_tables_from,
 };
+use crate::delivery_api::{Storage, storage_over};
 use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
 
 /// Startup-time failures specific to the HTTP server layer (config-load
@@ -152,6 +155,7 @@ pub async fn run(config: Config) -> ExitCode {
     // cache's; its handle comes back the same way.
     let rollup_levels_slot = Arc::new(pulsus_read::metrics::rollup::LevelSlot::new());
     let (rollup_levels_tx, rollup_levels_rx) = oneshot::channel();
+    let (bill_removal_tx, bill_removal_rx) = oneshot::channel::<JoinHandle<()>>();
     // Issue #778: the read cache, built by the reconnect loop beside the
     // level loop on the reader and `all` roles.
     let read_cache_slot: Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>> =
@@ -183,7 +187,7 @@ pub async fn run(config: Config) -> ExitCode {
     // startup, as the API's does.
     let drained: pulsus_recent::peer::Drained = {
         let slot = Arc::clone(&metric_writer_slot);
-        Arc::new(move || slot.get().is_none_or(|w| w.queued_bytes() == 0))
+        Arc::new(move || slot.get().is_none_or(|writer| writer.queued_bytes() == 0))
     };
     let (peers, membership_tasks) = match start_membership(
         &config,
@@ -234,6 +238,7 @@ pub async fn run(config: Config) -> ExitCode {
             label_cache_refresh: label_cache_refresh_tx,
             reprobe: reprobe_tx,
             rollup_levels: rollup_levels_tx,
+            bill_removal: bill_removal_tx,
             rollup_slot: Arc::clone(&rollup_levels_slot),
             read_cache_slot: Arc::clone(&read_cache_slot),
             peers: peers.clone(),
@@ -285,6 +290,7 @@ pub async fn run(config: Config) -> ExitCode {
                 label_cache_refresh_rx,
                 reprobe_rx,
                 rollup_levels_rx,
+                bill_removal_rx,
             )
             .await;
             stop_recent_tasks(recent_tasks).await;
@@ -302,6 +308,7 @@ pub async fn run(config: Config) -> ExitCode {
                 label_cache_refresh_rx,
                 reprobe_rx,
                 rollup_levels_rx,
+                bill_removal_rx,
             )
             .await;
             stop_recent_tasks(recent_tasks).await;
@@ -379,6 +386,7 @@ pub async fn run(config: Config) -> ExitCode {
         label_cache_refresh_rx,
         reprobe_rx,
         rollup_levels_rx,
+        bill_removal_rx,
     )
     .await;
 
@@ -400,6 +408,7 @@ async fn shutdown_background_tasks(
     label_cache_refresh_rx: oneshot::Receiver<JoinHandle<()>>,
     reprobe_rx: oneshot::Receiver<JoinHandle<()>>,
     rollup_levels_rx: oneshot::Receiver<JoinHandle<()>>,
+    bill_removal_rx: oneshot::Receiver<JoinHandle<()>>,
 ) {
     reconnect_handle.abort();
     let _ = reconnect_handle.await;
@@ -428,6 +437,11 @@ async fn shutdown_background_tasks(
     if let Ok(levels_handle) = rollup_levels_rx.await {
         levels_handle.abort();
         let _ = levels_handle.await;
+    }
+    // Issue #1043: stopped between a look and its removal, it sends nothing.
+    if let Ok(removal_handle) = bill_removal_rx.await {
+        removal_handle.abort();
+        let _ = removal_handle.await;
     }
 }
 
@@ -486,7 +500,7 @@ fn peer_config(config: &Config, roots: Option<rustls::RootCertStore>) -> PeerCon
             .peers
             .iter()
             .filter_map(|e| e.split_once('='))
-            .map(|(n, a)| (n.to_string(), a.to_string()))
+            .map(|(name, address)| (name.to_string(), address.to_string()))
             .collect(),
         tls,
         concat!(env!("PULSUS_VERSION"), " (", env!("PULSUS_GIT_SHA"), ")"),
@@ -587,7 +601,7 @@ pub(crate) async fn start_membership_on(
         label_cache,
     );
     let listener = match listener {
-        Some(l) => crate::peer_api::serve_on(l, tls, state),
+        Some(listener) => crate::peer_api::serve_on(listener, tls, state),
         None => crate::peer_api::bind_and_serve(&peer_listen(config), tls, state).await?,
     };
     Ok(Some((
@@ -605,8 +619,8 @@ fn peer_listen(config: &Config) -> String {
             .peers
             .iter()
             .filter_map(|e| e.split_once('='))
-            .find(|(n, _)| *n == me)
-            .map(|(_, a)| a.to_string())
+            .find(|(name, _)| *name == me)
+            .map(|(_, address)| address.to_string())
             .unwrap_or_default()
     })
 }
@@ -673,8 +687,8 @@ enum StartupError {
 impl From<NameCheckError> for StartupError {
     fn from(err: NameCheckError) -> Self {
         match err {
-            NameCheckError::Connect(e) => StartupError::Bootstrap(e),
-            NameCheckError::Statement(e) => StartupError::Schema(e),
+            NameCheckError::Connect(error) => StartupError::Bootstrap(error),
+            NameCheckError::Statement(error) => StartupError::Schema(error),
             NameCheckError::Missing(names) => StartupError::MissingServerNames(names),
             NameCheckError::SchemaAbsent(db) => StartupError::SchemaAbsent(db),
             NameCheckError::RetentionAbsent { db, comment } => {
@@ -711,6 +725,8 @@ struct BackgroundHandoff {
     reprobe: oneshot::Sender<JoinHandle<()>>,
     /// Issue #18 part B: the rollup level loop's handle.
     rollup_levels: oneshot::Sender<JoinHandle<()>>,
+    /// Issue #1043: the daily removal of old bill lines.
+    bill_removal: oneshot::Sender<JoinHandle<()>>,
     /// Issue #18 part B: the slot that loop fills.
     rollup_slot: Arc<pulsus_read::metrics::rollup::LevelSlot>,
     /// Issue #778: the read cache's slot, set beside the level loop.
@@ -740,6 +756,7 @@ fn spawn_reconnect_loop(
         label_cache_refresh: label_cache_refresh_tx,
         reprobe: reprobe_tx,
         rollup_levels: rollup_levels_tx,
+        bill_removal: bill_removal_tx,
         rollup_slot,
         read_cache_slot,
         peers,
@@ -783,10 +800,10 @@ fn spawn_reconnect_loop(
                         )
                         .with_consistency(consistency_from(&config))
                         {
-                            Ok(c) => Arc::new(c),
-                            Err(e) => {
+                            Ok(client) => Arc::new(client),
+                            Err(error) => {
                                 tracing::error!(
-                                    error = %e,
+                                    error = %error,
                                     "invalid clickhouse consistency config"
                                 );
                                 return;
@@ -841,6 +858,20 @@ fn spawn_reconnect_loop(
                             profile_writer_tables_from(&config),
                         ));
                         let _ = writer_slots.profile.set(profile_writer);
+
+                        // Issue #1043: the bill lines that no report can
+                        // read any more.
+                        match storage_over::<CostQl>(Arc::clone(&pool), &config, None) {
+                            Ok(Storage { client, tables }) => {
+                                let removal =
+                                    spawn_removal::<CostQl>(client, tables, Times::default());
+                                let _ = bill_removal_tx.send(removal);
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, "invalid clickhouse consistency config");
+                                return;
+                            }
+                        }
                     }
                     // The label cache (issue #30 architect plan; code-review
                     // round-1 fix): built and stored *before* `pool_slot` is
@@ -876,9 +907,9 @@ fn spawn_reconnect_loop(
                                 ),
                                 None => cache,
                             }),
-                            Err(e) => {
+                            Err(error) => {
                                 tracing::error!(
-                                    error = %e,
+                                    error = %error,
                                     "invalid clickhouse consistency config"
                                 );
                                 return;
@@ -945,9 +976,9 @@ fn spawn_reconnect_loop(
                                 );
                                 let _ = rollup_levels_tx.send(levels_handle);
                             }
-                            Err(e) => {
+                            Err(error) => {
                                 tracing::error!(
-                                    error = %e,
+                                    error = %error,
                                     "invalid clickhouse consistency config"
                                 );
                                 return;
@@ -1084,7 +1115,7 @@ async fn startup_checks(
             .with_consistency(consistency_from(config))
             {
                 Ok(client) => client,
-                Err(e) => return Attempt::failed_to_start(NameCheckError::Connect(e)),
+                Err(error) => return Attempt::failed_to_start(NameCheckError::Connect(error)),
             };
             let result = async {
                 // Issue #603: FIRST — no name is sent before it is known to
@@ -1284,6 +1315,7 @@ mod tests {
                 label_cache_refresh: refresh_tx,
                 reprobe: reprobe_tx,
                 rollup_levels: oneshot::channel().0,
+                bill_removal: oneshot::channel().0,
                 rollup_slot: Arc::new(pulsus_read::metrics::rollup::LevelSlot::new()),
                 read_cache_slot: Arc::new(OnceLock::new()),
                 peers: None,
@@ -1326,6 +1358,7 @@ mod tests {
                 label_cache_refresh: label_cache_refresh_tx,
                 reprobe: reprobe_tx,
                 rollup_levels: oneshot::channel().0,
+                bill_removal: oneshot::channel().0,
                 rollup_slot: Arc::new(pulsus_read::metrics::rollup::LevelSlot::new()),
                 read_cache_slot: Arc::new(OnceLock::new()),
                 peers: None,
@@ -1598,7 +1631,9 @@ mod tests {
         }
 
         fn code_and_message(status: &Option<tonic::Status>) -> Option<(Code, String)> {
-            status.as_ref().map(|s| (s.code(), s.message().to_string()))
+            status
+                .as_ref()
+                .map(|status| (status.code(), status.message().to_string()))
         }
 
         /// One log record timed now, body `x`.
@@ -1645,12 +1680,12 @@ mod tests {
             );
             let details = status
                 .as_ref()
-                .map(|s| RpcStatus::decode(s.details()).expect("a google.rpc.Status"));
+                .map(|status| RpcStatus::decode(status.details()).expect("a google.rpc.Status"));
             assert_eq!(
-                details.map(|d| d
+                details.map(|status| status
                     .details
                     .into_iter()
-                    .map(|a| a.type_url)
+                    .map(|detail| detail.type_url)
                     .collect::<Vec<_>>()),
                 Some(vec![RETRY_INFO.to_string()])
             );
@@ -1747,7 +1782,7 @@ mod tests {
 
             let status = status_of(client.export(one_log_record())).await;
             assert_eq!(
-                status.as_ref().map(|s| s.code()),
+                status.as_ref().map(|status| status.code()),
                 Some(Code::Unauthenticated),
                 "{status:?}"
             );
@@ -1758,7 +1793,7 @@ mod tests {
                 .insert("authorization", "Basic dTpw".parse().expect("ASCII"));
             let status = status_of(client.export(request)).await;
             assert_eq!(
-                status.as_ref().map(|s| s.code()),
+                status.as_ref().map(|status| status.code()),
                 Some(Code::ResourceExhausted),
                 "{status:?}"
             );
@@ -1799,7 +1834,7 @@ mod tests {
                 loop {
                     match tls.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => response.extend_from_slice(&buf[..n]),
+                        Ok(length) => response.extend_from_slice(&buf[..length]),
                     }
                 }
             })
@@ -1810,9 +1845,9 @@ mod tests {
         }
     }
 
-    /// Issue #18 part B: a level loop that was never started — its sender
-    /// already dropped, so the receiver resolves at once.
-    fn no_level_loop() -> oneshot::Receiver<JoinHandle<()>> {
+    /// A background task that was never started: its sender is dropped, so
+    /// the receiver resolves at once.
+    fn no_task() -> oneshot::Receiver<JoinHandle<()>> {
         let (tx, rx) = oneshot::channel();
         drop(tx);
         rx
@@ -1838,7 +1873,8 @@ mod tests {
                 reconnect_handle,
                 label_cache_refresh_rx,
                 reprobe_rx,
-                no_level_loop(),
+                no_task(),
+                no_task(),
             ),
         )
         .await
@@ -1866,7 +1902,8 @@ mod tests {
                 reconnect_handle,
                 label_cache_refresh_rx,
                 reprobe_rx,
-                no_level_loop(),
+                no_task(),
+                no_task(),
             ),
         )
         .await
@@ -1891,7 +1928,8 @@ mod tests {
                 reconnect_handle,
                 label_cache_refresh_rx,
                 reprobe_rx,
-                no_level_loop(),
+                no_task(),
+                no_task(),
             ),
         )
         .await
