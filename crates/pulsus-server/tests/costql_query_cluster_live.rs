@@ -162,4 +162,18 @@ async fn every_server_gives_the_same_money() {
     for server in &servers {
         assert_eq!(asked(server), whole_sum("800.00"));
     }
+
+    // A shard of which no server can be reached: nothing listens at its
+    // address.
+    let (database, table) = (&cluster.database, format!("{LINES}_dist"));
+    for sql in [
+        format!("DROP TABLE {database}.{table} SYNC"),
+        format!(
+            "CREATE TABLE {database}.{table} AS \
+             remote('127.0.0.1:9000,127.0.0.1:1', '{database}', '{LINES}')"
+        ),
+    ] {
+        run(&node_b.client, &sql).await;
+    }
+    assert_eq!(asked(&servers[1]), (503, not_readable));
 }

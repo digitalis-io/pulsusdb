@@ -354,5 +354,9 @@ mod tests {
                 None,
             ]
         );
+        let not_readable = text(369);
+        for code in [32, 95, 96, 198, 209, 210, 265, 279, 297, 519, 904] {
+            assert_eq!(text(code), not_readable, "{code}");
+        }
     }
 }
