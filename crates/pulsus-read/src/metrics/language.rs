@@ -215,6 +215,8 @@ pub(super) struct ListsRead {
     pub(super) cap: usize,
     /// The labels that the names have whatever is stored.
     pub(super) own: Vec<&'static str>,
+    /// The text that is no value if there is no other.
+    pub(super) alone: Option<&'static str>,
 }
 
 impl ListsRead {
@@ -306,6 +308,7 @@ impl MetricsEngine {
                 read.entries.push(list.listed(rows));
                 read.cap = read.cap.max(list.most_entries);
                 read.own.extend(&list.own);
+                read.alone = read.alone.or(list.alone);
             }
         }
         Ok(read)

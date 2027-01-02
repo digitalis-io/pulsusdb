@@ -48,12 +48,13 @@ pub struct ListRead {
     pub most_entries: usize,
     /// The labels of its rows, in the order of their numbers from 1.
     pub names: Vec<String>,
-    /// What stands before each text.
-    pub before: &'static str,
     /// What each entry has beside its row.
     pub beside: Labels,
     /// The labels that the name has whatever is stored.
     pub own: Vec<&'static str>,
+    /// A text that stands for the lack of a value: it is no value if a
+    /// request finds no other.
+    pub alone: Option<&'static str>,
 }
 
 impl ListRead {
@@ -63,7 +64,7 @@ impl ListRead {
         let pair = |(number, text): &(u8, String)| {
             let name = self.names.get(usize::from(*number).saturating_sub(1));
             let name = name.cloned().unwrap_or_default();
-            (name, format!("{}{text}", self.before))
+            (name, text.clone())
         };
         let listed = rows.iter().map(|row| {
             let mut labels: Labels = row.iter().map(pair).chain(self.beside.clone()).collect();

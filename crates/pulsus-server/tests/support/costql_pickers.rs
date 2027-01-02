@@ -42,7 +42,7 @@ pub fn cut(data: &str) -> String {
     format!(r#"{{"status":"success","data":{data},"warnings":["{CUT}"]}}"#)
 }
 
-/// What a name's list of labels shows beside these keys of tags.
+/// What a name's list of labels shows beside these of tags.
 pub fn labels_with(keys: &[&str]) -> String {
     let own = [
         "__name__",
@@ -76,7 +76,7 @@ pub fn labels_with(keys: &[&str]) -> String {
         "sub_account_name",
         "zone",
     ];
-    let keys = keys.iter().map(|key| format!("tag:{key}"));
+    let keys = keys.iter().map(|key| (*key).to_owned());
     let mut labels: Vec<String> = own.iter().map(|label| (*label).to_owned()).collect();
     labels.extend(keys);
     labels.sort();

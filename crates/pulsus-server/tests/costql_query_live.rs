@@ -52,7 +52,10 @@ use costql_query::{
     result_of, rows_read, said_of,
 };
 use costql_single::{clickhouse_address, client, spawn, spawn_at};
-use costql_tags::{TENANTS, kinds, november, questions as questions_of_tags, questions_of_kinds};
+use costql_tags::{
+    TENANTS, kinds, november, of_many_keys, of_more_keys, questions as questions_of_tags,
+    questions_of_kinds, questions_of_many_keys, questions_of_more_keys,
+};
 use costql_whole_bills::{
     asked_of_november, asked_of_revised, correction, revised, strays, without_december,
 };
@@ -225,10 +228,10 @@ async fn limits_and_refusals() {
              it",
         ),
         (
-            path(&format!("sum by (service) ({summed})"), IN_A_CHART),
+            path(&format!("sum by (Service) ({summed})"), IN_A_CHART),
             400,
             "bad_data",
-            "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
+            "UNKNOWN_DIMENSION: Service is not a label of a cost name; these are: provider, \
              billing_account, sub_account, sub_account_name, region, service_category, \
              cloud_service, \
              charge_category, resource_id, zone, resource_type, charge_class, \
@@ -236,7 +239,8 @@ async fn limits_and_refusals() {
              commitment_discount_id, commitment_discount_status, commitment_discount_type, \
              tag:<key>, tag_type:<key>, tag_state:<key>, focus:BillingAccountName, \
              focus:ResourceName, focus:CommitmentDiscountName, focus:ChargeDescription, \
-             currency, billing_currency, cost_basis, cost_origin, cost_kind",
+             currency, billing_currency, cost_basis, cost_origin, cost_kind and each tag by its \
+             key in small letters, such as team or cost_center",
         ),
         (
             path(&format!("sum without (currency) ({summed})"), FIRST),
@@ -871,14 +875,25 @@ async fn what_the_pickers_show() {
             r#"["billed","effective"]"#,
         ),
         ("label/billing_month/values", OF_EFFECTIVE, "[]"),
+        ("label/Job/values", OF_EFFECTIVE, "[]"),
         ("label/job/values", OF_EFFECTIVE, "[]"),
         (
             "labels",
             r#"{__name__="costql:effective",job="a"}"#,
+            &labels_with(&[])[..],
+        ),
+        (
+            "labels",
+            r#"{__name__="costql:effective",billing_month="2026-11"}"#,
             r#"["__name__"]"#,
         ),
         ("label/__name__/values", r#"{provider="AWS"}"#, NAMES),
-        ("label/__name__/values", r#"{job="a"}"#, "[]"),
+        ("label/__name__/values", r#"{job="a"}"#, NAMES),
+        (
+            "label/__name__/values",
+            r#"{billing_month="2026-11"}"#,
+            "[]",
+        ),
         (
             "label/__name__/values",
             r#"{__name__=~"(?i).*COST.*eff.*"}"#,
@@ -968,7 +983,8 @@ async fn what_the_pickers_show() {
         ),
         ("label/provider/values", &[OF_EFFECTIVE, in_aws], 2),
         ("label/provider/values", &[OF_EFFECTIVE, OF_EFFECTIVE], 1),
-        ("label/job/values", &[OF_EFFECTIVE], 0),
+        ("label/job/values", &[OF_EFFECTIVE], 1),
+        ("label/Job/values", &[OF_EFFECTIVE], 0),
         ("labels", &[r#"{__name__=~".+"}"#], 0),
         ("label/__name__/values", &[OF_EFFECTIVE], 0),
     ] {
@@ -1009,11 +1025,17 @@ async fn what_the_pickers_show() {
     with_it.push(SERIES_OF_UP.to_owned());
     assert_shown("t1", &path, &success(&listed(&with_it)));
     let of_job = r#"{__name__=~"costql:effective|up",job="a"}"#;
-    assert_shown(
-        "t1",
-        &list("labels", &[of_job], to_now),
-        &success(r#"["__name__","job"]"#),
-    );
+    let of_series = format!("[{SERIES_OF_UP}]");
+    for (route, data) in [
+        ("labels", &labels_with(&["job"])[..]),
+        ("label/provider/values", "[]"),
+        ("label/job/values", r#"["a"]"#),
+        ("series", &of_series),
+    ] {
+        let path = list(route, &[of_job], to_now);
+        let sent = assert_shown("t1", &path, &success(data));
+        assert_lists(&[&client], &[(sent, 1)]).await;
+    }
     let described = get(server.port, "t1", "/api/v1/metadata").body;
     let of_up = r#","up":[{"type":"gauge","help":"h","unit":""}]}}"#;
     assert!(described.ends_with(of_up), "{described}");
@@ -1031,6 +1053,83 @@ async fn what_the_pickers_show() {
         get(of_two.port, "t1", &path).body,
         cut(r#"["bkt-1","i-1"]"#)
     );
+}
+
+/// T8 of query plan 8.
+#[tokio::test(flavor = "multi_thread")]
+async fn tags_in_the_pickers() {
+    skip_unless_live!();
+    let port: u16 = 31_670;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_pickers_tags_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    of_many_keys()
+        .store(database.name(), &[&client], "t1", 1)
+        .await;
+    let server = spawn_with(port, &database, &[("PULSUS_CACHE_TTL", "1s")]);
+    wait_for_source(server.port, "t1").await;
+    let seconds = chrono::Utc::now().timestamp() - 60;
+    with_up(&server, seconds).await;
+    let labels = labels_with(&[
+        "app_kubernetes_io_name",
+        "cost_center",
+        "enabled",
+        "owner",
+        "tag:123456789/env",
+        "tag:Region",
+        "team",
+    ]);
+    let of_resource =
+        |resource: &str| format!(r#"{{__name__="costql:effective",resource_id="{resource}"}}"#);
+    let (of_vm_3, of_vm_2) = (of_resource("vm-3"), of_resource("vm-2"));
+    const UNTAGGED: &[(&str, &str)] = &[("team", "(untagged)")];
+    let of_untagged = [1, 4, 0].map(|number| {
+        let (account, _, resource, _) = GROUPS[number];
+        (account, None, resource, UNTAGGED)
+    });
+    let of_untagged = listed(&series("effective", &of_untagged));
+    let of_both = r#"{__name__=~"costql:effective|up"}"#;
+    let mut requests = Vec::new();
+    for (route, matches, data, statements) in [
+        ("labels", &[OF_EFFECTIVE][..], &labels[..], 1),
+        (
+            "label/team/values",
+            &[OF_EFFECTIVE],
+            r#"["(untagged)","data","pay"]"#,
+            1,
+        ),
+        (
+            "label/team/values",
+            &[&of_vm_3, &of_vm_2],
+            r#"["(untagged)","data"]"#,
+            2,
+        ),
+        ("label/team/values", &[&of_vm_3], "[]", 1),
+        ("label/job/values", &[OF_EFFECTIVE], "[]", 1),
+        (
+            "series",
+            &[r#"{__name__="costql:effective",team="(untagged)"}"#],
+            &of_untagged,
+            1,
+        ),
+        ("label/__name__/values", &[r#"{job="a"}"#], NAMES, 0),
+    ] {
+        let path = in_november(route, matches);
+        let reply = get(server.port, "t1", &path);
+        let expected = (200, success(data));
+        assert_eq!((reply.status, reply.body), expected, "{path}");
+        requests.push((reply.query_id, statements));
+    }
+    let to_now = Some((NOVEMBER, seconds + 60));
+    let path = list("label/job/values", &[of_both], to_now);
+    let reply = get(server.port, "t1", &path);
+    assert_eq!((reply.status, reply.body), (200, success(r#"["a"]"#)));
+    requests.push((reply.query_id, 1));
+    assert_lists(&[&client], &requests).await;
+
+    let path = format!("{}&limit=2", in_november("labels", &[OF_EFFECTIVE]));
+    let first = cut(r#"["__name__","app_kubernetes_io_name"]"#);
+    assert_eq!(get(server.port, "t1", &path).body, first);
 }
 
 /// T9b of query plan 5.
@@ -3023,4 +3122,80 @@ async fn cost_by_tag() {
             assert_eq!((reply.status, reply.body), expected, "{ctx}");
         }
     }
+}
+
+/// T7 of query plan 8.
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_by_plain_label() {
+    skip_unless_live!();
+    let port: u16 = 31_671;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_plain_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    for tenant in &TENANTS[..2] {
+        of_many_keys()
+            .store(database.name(), &[&client], tenant.name, tenant.factor)
+            .await;
+    }
+    let of_more = &TENANTS[2];
+    of_more_keys()
+        .store(database.name(), &[&client], of_more.name, of_more.factor)
+        .await;
+    let server = spawn(port, &database);
+    let mut requests = Vec::new();
+    for (tenants, questions) in [
+        (&TENANTS[..2], questions_of_many_keys()),
+        (&TENANTS[2..], questions_of_more_keys()),
+    ] {
+        for asked in questions {
+            let path = path(&asked.query, asked.times);
+            let statements = match asked.query.contains("costql:invoice") {
+                true => 3,
+                false => 2,
+            };
+            for tenant in tenants {
+                let reply = get_of(server.port, tenant.name, &path);
+                let expected = (200, asked.answer(tenant));
+                let ctx = format!("{}, {:?}", asked.query, tenant.name);
+                assert_eq!((reply.status, reply.body), expected, "{ctx}");
+                requests.push((reply.query_id, statements));
+            }
+        }
+    }
+    let by_team = questions_of_many_keys().remove(0);
+    let posted = post(server.port, "t1", &path(&by_team.query, by_team.times));
+    assert_eq!(posted.body, by_team.answer(&TENANTS[0]));
+    assert_statements(&client, &requests).await;
+
+    // By day, past the day that both sources are complete to.
+    let by_day = "sum by (team) (sum_over_time(costql:list[1d]))";
+    let times = Times::Chart(day(20), day(34), DAY);
+    let shown = shown(&get_of(server.port, of_more.name, &path(by_day, times)));
+    assert_eq!(
+        amounts(&shown, &["team", "currency"]),
+        [
+            ("(untagged)/GBP 2026-12-01T00", "180.00"),
+            ("data/GBP 2026-11-21T00", "360.00"),
+            ("data/USD 2026-11-21T00", "91.50"),
+        ]
+        .map(|(labels, amount)| (labels.to_owned(), amount.to_owned()))
+    );
+    let unknown = shown["cost"]["unknown"].as_array().expect("a list");
+    let unknown = unknown.iter().map(|entry| {
+        let labels = &entry["labels"];
+        let time = written(entry["t"].as_i64().expect("whole seconds"));
+        let told = [&labels["team"], &labels["currency"], &entry["reason"]];
+        let [team, currency, reason] = told.map(|text| text.as_str().expect("a text"));
+        format!("{team} {currency} {} {reason}", &time[..10])
+    });
+    assert_eq!(
+        unknown.collect::<Vec<_>>(),
+        [
+            "(untagged) GBP 2026-11-21 basis_unavailable",
+            "(untagged) GBP 2026-12-04 not_yet_reported",
+            "data GBP 2026-12-04 not_yet_reported",
+            "data USD 2026-12-04 not_yet_reported",
+        ]
+    );
+    assert!(shown["cost"].get("windows").is_none(), "{shown}");
 }

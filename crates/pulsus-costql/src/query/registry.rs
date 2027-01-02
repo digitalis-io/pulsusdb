@@ -2,7 +2,7 @@
 //! code compares a name, a label or a provider with a text.
 
 use pulsus_language::error::Code;
-use pulsus_language::registry::{self, Registry, Shown, Use, label};
+use pulsus_language::registry::{self, Registry, Shown, Use, is_plain, label};
 use pulsus_model::Namespace;
 
 use crate::catalogue::DateBasis;
@@ -228,7 +228,7 @@ static LABELS_OF_BILLS: &[Label] = &labels(Label {
 
 const BILLING_MONTH: Label = date("billing_month", Source::BillMonth);
 
-const fn labels(billing_month: Label) -> [Label; 37] {
+const fn labels(billing_month: Label) -> [Label; 38] {
     [
         of_sources("provider", "ServiceProviderName", Tells::Providers),
         of_sources("billing_account", "BillingAccountId", Tells::Accounts),
@@ -280,6 +280,10 @@ const fn labels(billing_month: Label) -> [Label; 37] {
             Shown::Named,
         ),
         of_column("focus:ChargeDescription", "ChargeDescription", Shown::Named),
+        Label {
+            told: Some("each tag by its key in small letters, such as team or cost_center"),
+            ..of_tag("", TagPart::Plain)
+        },
         of_currency("currency", "BillingCurrency"),
         of_currency("billing_currency", "BillingCurrency"),
         of_all_lines("cost_basis", Source::Basis),
@@ -317,6 +321,13 @@ pub fn described() -> Vec<(&'static str, String)> {
         Some((name, text))
     });
     described.collect()
+}
+
+/// The plain labels that are a name's own: a tag with such a key keeps its
+/// key.
+pub fn taken() -> impl Iterator<Item = &'static str> {
+    let own = LABELS.iter().map(|label| label.name);
+    own.filter(|name| is_plain(name))
 }
 
 /// Amounts that differ in `label` are in different currencies.
@@ -469,6 +480,7 @@ mod tests {
                     when_named
                 ),
                 of_column("focus:ChargeDescription", "ChargeDescription", when_named),
+                ("", Source::Tag(TagPart::Plain), when_named),
                 of_column("currency", "BillingCurrency", always),
                 of_column("billing_currency", "BillingCurrency", always),
                 ("cost_basis", Source::Basis, always),
@@ -510,33 +522,81 @@ mod tests {
             ("tag:Team", "tag:", "Team"),
             ("tag_state:team", "tag_state:", "team"),
             ("focus:ResourceName", "focus:ResourceName", ""),
+            ("region", "region", ""),
+            ("cost_basis", "cost_basis", ""),
+            ("billing_month", "billing_month", ""),
+            ("team", "", "team"),
+            ("a1", "", "a1"),
+            ("cost_center", "", "cost_center"),
+            ("job", "", "job"),
+            ("tag", "", "tag"),
         ] {
             assert_eq!(found(name), Some((row, key.to_owned(), name.to_owned())));
         }
         for name in [
             "tag:",
             "tag_state:",
-            "tag",
             "focus:SubAccountName",
             "focus:",
+            "Team",
+            "_x",
+            "1a",
+            "a-b",
+            "é",
+            "",
         ] {
             assert_eq!(found(name), None, "{name}");
         }
 
         for name in ["costql:effective", "costql:invoice"] {
             for label in LABELS {
-                let asked = match label.name.ends_with(':') {
-                    true => format!("{}team", label.name),
-                    false => label.name.to_owned(),
+                let asked = match label.value.source {
+                    Source::Tag(_) => format!("{}team", label.name),
+                    _ => label.name.to_owned(),
                 };
                 let is_date = matches!(label.value.source, Source::Date | Source::BillMonth);
                 assert_eq!(COST.has(name, &asked), !is_date, "{name}, {asked}");
             }
-            for label in ["tag:", "billing_month", "job", ""] {
+            for label in ["tag:", "billing_month", "Job", ""] {
                 assert!(!COST.has(name, label), "{name}, {label}");
             }
         }
         assert!(!COST.has("costql:invoice_list", "provider"));
+        assert_eq!(
+            taken().collect::<Vec<_>>(),
+            [
+                "provider",
+                "billing_account",
+                "sub_account",
+                "sub_account_name",
+                "region",
+                "service_category",
+                "cloud_service",
+                "charge_category",
+                "resource_id",
+                "zone",
+                "resource_type",
+                "charge_class",
+                "service_subcategory",
+                "host_provider",
+                "invoice_issuer",
+                "sku_id",
+                "sku_price_id",
+                "commitment_discount_id",
+                "commitment_discount_status",
+                "commitment_discount_type",
+                "currency",
+                "billing_currency",
+                "cost_basis",
+                "cost_origin",
+                "cost_kind",
+                "billing_month",
+                "billing_period_start",
+                "charge_month",
+                "charge_period_start",
+                "charge_period_end",
+            ]
+        );
     }
 
     /// T4 of query plan 5.

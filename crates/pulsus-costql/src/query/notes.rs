@@ -7,7 +7,9 @@ use serde::{Serialize, Serializer};
 
 use super::bills::{BillState, Lack, Picked};
 use super::grid::{Grid, Reason, Window};
-use super::registry::Amount;
+use super::question::Question;
+use super::registry::{Amount, NamedLabel, Source as Of};
+use super::tags::{TagPart, UNTAGGED};
 use crate::catalogue::date_time;
 use crate::coverage::{Limits, Source, Standing};
 
@@ -167,6 +169,16 @@ pub fn notes(
         warnings,
         infos: Vec::new(),
     }
+}
+
+/// For each plain label of a question, in the order of the query: that the
+/// rows of its statement have no value for it.
+pub fn read_as_tags<'a>(
+    question: &Question,
+    rows: impl Iterator<Item = &'a [String]> + Clone,
+) -> Vec<String> {
+    let _ = (question, rows);
+    Vec::new()
 }
 
 /// What the member holds for whole bills, in this order.

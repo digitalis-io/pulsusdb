@@ -1,4 +1,9 @@
-//! What a tag of a line is: its text, its type and its state.
+//! What a tag of a line is: its text, its type and its state; and which
+//! plain label reaches it.
+
+use pulsus_language::registry::PLAIN;
+
+use super::registry::taken;
 
 /// What a label says of a tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6,13 +11,28 @@ pub enum TagPart {
     Value,
     Type,
     State,
+    /// The text, or that there is none, of every key that has this plain
+    /// label.
+    Plain,
 }
 
-/// What stands before a key in the label of its text.
-pub const NAMED: &str = "tag:";
+/// A row for each key of a line: the label that reaches it.
+pub const EACH_KEY: &str = "arrayJoin(arrayMap(key -> label_of(key), \
+     arrayFilter(key -> key != '', JSONExtractKeys(ifNull(Tags, '')))))";
 
-/// A row for each key of a line.
-pub const EACH_KEY: &str = "arrayJoin(JSONExtractKeys(ifNull(Tags, '')))";
+/// The plain label of a key: small letters, and `_` for every other
+/// character that is no digit.
+const FOLD: &str = r##"key -> translate(key, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ !"#$%&\'()*+,-./:;<=>?@[\\]^`{|}~', 'abcdefghijklmnopqrstuvwxyz________________________________') AS fold"##;
+
+/// The text of the first key, by its bytes, that has the plain label and a
+/// text.
+const PLAIN_TEXT: &str = "\
+arrayFirst(text -> text != '', arrayMap(tag -> tag_value(tag.2), arraySort(arrayFilter(tag -> fold(tag.1) = {plain_n:String}, JSONExtractKeysAndValuesRaw(ifNull(Tags, '')))))) AS plain_text_n,
+                 if(plain_text_n = '', '(untagged)', plain_text_n) AS plain_n";
+
+/// A key's plain label, or its own where that has another meaning.
+const LABEL_OF: &str = "\
+key -> if(match(fold(key), '{plain}') AND fold(key) NOT IN ({taken}), fold(key), concat('tag:', key)) AS label_of";
 
 /// What the three say of a tag's JSON text `raw`, which is empty for a key
 /// that is not there.
@@ -25,16 +45,45 @@ raw -> multiIf(startsWith(raw, '\"'), JSONExtractString(concat('[', raw, ']'), 1
 const VALUE: &str = "value";
 
 /// What an answer says for the text of a tag that has none.
-const UNTAGGED: &str = "(untagged)";
+pub const UNTAGGED: &str = "(untagged)";
 
-/// The parts of a statement that read the tags of so many keys, the first of
-/// which is the parameter `tag_0`.
-pub fn parts(keys: usize) -> impl Iterator<Item = String> {
-    let read = |number: usize| {
-        format!("JSONExtractRaw(ifNull(Tags, ''), {{tag_{number}:String}}) AS tag_{number}")
-    };
-    let said = (keys > 0).then_some(SAID_OF_RAW.to_owned());
-    said.into_iter().chain((0..keys).map(read))
+/// What a statement reads of the tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Read {
+    /// So many keys, the first of which is the parameter `tag_0`.
+    pub keys: usize,
+    /// So many plain labels, the first of which is `plain_0`.
+    pub plain: usize,
+    /// The label of each key.
+    pub labels: bool,
+}
+
+impl Read {
+    /// The parts of the statement, each once.
+    pub fn parts(self) -> Vec<String> {
+        let Read {
+            keys,
+            plain,
+            labels,
+        } = self;
+        let of_key = |number: usize| {
+            format!("JSONExtractRaw(ifNull(Tags, ''), {{tag_{number}:String}}) AS tag_{number}")
+        };
+        let of_plain = |number: usize| {
+            let numbered = |name: &str| format!("{name}_{number}");
+            let text = PLAIN_TEXT.replace("plain_text_n", &numbered("plain_text"));
+            text.replace("plain_n", &numbered("plain"))
+        };
+        let label_of = || {
+            let taken = taken().map(|label| format!("'{label}'"));
+            let taken = taken.collect::<Vec<_>>().join(", ");
+            let label_of = LABEL_OF.replace("{plain}", PLAIN);
+            label_of.replace("{taken}", &taken)
+        };
+        let said = (keys + plain > 0).then_some(SAID_OF_RAW.to_owned());
+        let fold = (plain > 0 || labels).then_some(FOLD.to_owned());
+        said.into_iter().chain((0..keys).map(of_key)).collect()
+    }
 }
 
 impl TagPart {
@@ -44,16 +93,18 @@ impl TagPart {
             TagPart::Value => "tag_value",
             TagPart::Type => "tag_type",
             TagPart::State => "tag_state",
+            TagPart::Plain => return format!("plain_{number}"),
         };
         format!("{says}(tag_{number})")
     }
 
     /// What stands before a filter's comparison of `value`: a filter on the
-    /// text of a tag holds only where it has one.
+    /// text of a tag holds only where it has one. A plain label has a value
+    /// for every line.
     pub fn before_comparison(self, value: &str) -> String {
         match self {
             TagPart::Value => format!("{value} != '' AND "),
-            TagPart::Type | TagPart::State => String::new(),
+            TagPart::Type | TagPart::State | TagPart::Plain => String::new(),
         }
     }
 }

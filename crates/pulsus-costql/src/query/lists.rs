@@ -5,8 +5,9 @@ use pulsus_language::error::LanguageError;
 use pulsus_language::lists::{self, ListRead, Listed, ListedLabels, Picked};
 use pulsus_language::statement::Statement;
 
-use super::registry::{Amount, COST, NamedLabel, Value};
+use super::registry::{Amount, COST, NamedLabel, Source, Value};
 use super::render::{Reads, conditions, named, values_sent};
+use super::tags::TagPart;
 use super::{Asking, tags};
 use crate::catalogue::{DateBasis, Span, published_batches};
 use crate::focus::Dataset;
@@ -45,34 +46,39 @@ fn list_read(listed: &Listed<'_, Amount, Value>, asking: &Asking<'_>) -> ListRea
     let Listed { name, filters, .. } = listed;
     let tables = asking.tables;
     let most_entries = usize::try_from(tables.most_series).unwrap_or(usize::MAX);
-    let statement = |labels: &[NamedLabel], pairs: &dyn Fn(&Reads<'_>) -> Vec<String>| {
-        let reads = Reads::new(listed.amount, labels, filters);
-        lists_of(listed, asking, &reads, &pairs(&reads), most_entries)
-    };
     let values = |labels: &[NamedLabel]| {
-        statement(labels, &|reads| {
-            labels.iter().map(|label| reads.value(label)).collect()
-        })
+        let reads = Reads::new(listed.amount, labels, filters);
+        let values: Vec<String> = labels.iter().map(|label| reads.value(label)).collect();
+        lists_of(listed, asking, &reads, &values, most_entries)
     };
     let read = |statement: Statement, names: Vec<String>| ListRead {
         statement,
         most_rows_read: tables.most_rows_read,
         most_entries,
         names,
-        before: "",
         beside: Vec::new(),
         own: Vec::new(),
+        alone: None,
     };
     match &listed.what {
         ListedLabels::Keys => ListRead {
-            before: tags::NAMED,
             own: name.own_labels(),
             ..read(
-                statement(&[], &|_| vec![tags::EACH_KEY.to_owned()]),
+                lists_of(
+                    listed,
+                    asking,
+                    &Reads::new(listed.amount, &[], filters).with_keys(),
+                    &[tags::EACH_KEY.to_owned()],
+                    most_entries,
+                ),
                 Vec::new(),
             )
         },
-        ListedLabels::One(label) => read(values(std::slice::from_ref(label)), Vec::new()),
+        ListedLabels::One(label) => ListRead {
+            alone: (label.label.value.source == Source::Tag(TagPart::Plain))
+                .then_some(tags::UNTAGGED),
+            ..read(values(std::slice::from_ref(label)), Vec::new())
+        },
         ListedLabels::OfSeries(labels) => ListRead {
             beside: vec![("__name__".to_owned(), name.name.to_owned())],
             ..read(
@@ -219,8 +225,11 @@ mod tests {
             ..NOVEMBER
         };
         let providers = listed(&values("costql:effective", "provider"));
-        let expected = keys.replace(tags::EACH_KEY, "ifNull(ServiceProviderName, '')");
-        assert_eq!(providers.statement.sql, expected);
+        let (_, lines) = keys.split_once("]) AS entry").expect("the pairs");
+        let first = "SELECT entry\nFROM (SELECT arrayFilter(pair -> pair.2 != '', [(1, \
+                     ifNull(ServiceProviderName, ''))]) AS entry";
+        assert_eq!(providers.statement.sql, format!("{first}{lines}"));
+        assert_eq!(providers.alone, None);
         assert_eq!(providers, listed(&values("costql:billed", "provider")));
         for (name, basis) in [
             ("costql:effective", "(1, 'effective')"),
@@ -234,6 +243,12 @@ mod tests {
             ("(1, tag_value(tag_0))", vec![("tag_0", "owner")])
         );
         assert!(!owners.statement.sql.contains("owner"));
+        assert_eq!(owners.alone, None);
+        let teams = listed(&values("costql:effective", "team"));
+        assert_eq!(parts(&teams), ("(1, plain_0)", vec![("plain_0", "team")]));
+        assert_eq!(teams.alone, Some("(untagged)"));
+        let begins = "\nFROM (WITH raw -> ";
+        assert!(teams.statement.sql.contains(begins));
 
         let team = [filter("tag:team", MatchOp::Re, "pay|data")];
         let series = listed(&Picked {
@@ -273,7 +288,7 @@ mod tests {
         assert_eq!(limited(Some(20_000)), "10001");
 
         let nothing = |picked: &Picked<'_>| list_in(picked, &single()).is_none();
-        for label in ["billing_month", "job"] {
+        for label in ["billing_month", "Job"] {
             assert!(nothing(&values("costql:effective", label)), "{label}");
             let filters = [filter(label, MatchOp::Eq, "x")];
             let filtered = Picked {
@@ -285,7 +300,7 @@ mod tests {
         let parameters = [pair("cost_x", "1")];
         let refused = Picked {
             parameters: &parameters,
-            ..values("costql:effective", "job")
+            ..values("costql:effective", "Job")
         };
         let asking = Asking {
             tenant: "t1",
@@ -311,8 +326,8 @@ mod tests {
             let owned = pairs.map(|(label, text)| ((*label).to_owned(), (*text).to_owned()));
             owned.collect()
         };
-        let keys = listed(&NOVEMBER).listed(&[row(&[(1, "owner")]), row(&[(1, "team")])]);
-        assert_eq!(keys, [set(&[("", "tag:owner")]), set(&[("", "tag:team")])]);
+        let keys = listed(&NOVEMBER).listed(&[row(&[(1, "tag:Region")]), row(&[(1, "team")])]);
+        assert_eq!(keys, [set(&[("", "tag:Region")]), set(&[("", "team")])]);
 
         let series = listed(&Picked {
             wanted: Wanted::Series,

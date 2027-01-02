@@ -10,3 +10,4 @@ publish = false
 pulsus-model = { path = "../pulsus-model" }
 pulsus-promql = { path = "../pulsus-promql" }
 pulsus-re2 = { path = "../pulsus-re2" }
+regex = { workspace = true }

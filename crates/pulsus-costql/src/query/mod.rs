@@ -12,7 +12,7 @@
 //! | [`lists`] | what a picker shows of the published charges |
 //! | [`money`] | how money is rounded and printed |
 //! | [`notes`] | what an answer says beside its amounts |
-//! | [`tags`] | what a tag is: its text, its type and its state |
+//! | [`tags`] | what a tag is: its text, its type and its state; and which plain label reaches it |
 
 pub mod bills;
 pub mod grid;
@@ -340,6 +340,11 @@ impl Compiled {
     pub fn answer(mut self, limit: Option<usize>) -> Answer {
         let taken = std::mem::take(&mut self.taken);
         let question = &self.question;
+        let rows = taken.iter().map(|taken| &taken.labels[..]);
+        let read_as_tags = match self.statement {
+            Some(_) => notes::read_as_tags(question, rows),
+            None => Vec::new(),
+        };
         let answered = taken.into_iter().map(|taken| answered(question, taken));
         // One without a point is told of, and is no series of the answer.
         let (mut shown, without): (Vec<Answered>, Vec<Answered>) =
@@ -353,7 +358,7 @@ impl Compiled {
         let Notes {
             facts,
             warnings,
-            infos,
+            mut infos,
         } = match &self.picked {
             Some(picked) => notes::of_bills(self.in_scope.sources(), picked),
             None => notes::notes(
@@ -364,6 +369,7 @@ impl Compiled {
                 self.in_scope.of_all(),
             ),
         };
+        infos.extend(read_as_tags);
         Answer {
             series: shown.into_iter().map(|answered| answered.series).collect(),
             facts,
@@ -897,6 +903,49 @@ mod tests {
         assert!(lacking.facts.contains(windows), "{}", lacking.facts);
         let entry = ("A".to_owned(), 33, "basis_unavailable".to_owned());
         assert_eq!(unknown(&lacking), [entry]);
+    }
+
+    /// T5 of query plan 8.
+    #[test]
+    fn a_label_nobody_uses() {
+        let note = |label: &str| {
+            format!(
+                "{label} is read as a tag; this answer has no value for it other than (untagged)"
+            )
+        };
+        let infos = |query: &str, rows: &[&[&str]]| {
+            let query = query.replace("SUM", "sum_over_time(costql:effective");
+            let november = Times::instant(DECEMBER);
+            let mut compiled = compiled(&query, november, 10_000);
+            for row in rows {
+                let labels = row.iter().chain(&["GBP", "GBP"]);
+                let labels = labels.map(|label| (*label).to_owned()).collect();
+                let taken = compiled.take(labels, vec![(0, "1".to_owned())], None);
+                taken.expect("it is taken");
+            }
+            compiled.answer(None).infos
+        };
+        let (none, by_team) = (Vec::<String>::new(), "sum by (team) (SUM[30d]))");
+        let filtered = r#"sum(SUM{team="data"}[30d]))"#;
+        let two = r#"sum by (team) (SUM{job="api"}[30d]))"#;
+        for (query, rows, expected) in [
+            (filtered, &[][..], vec![note("team")]),
+            (filtered, &[&[][..]], none.clone()),
+            (by_team, &[], vec![note("team")]),
+            (by_team, &[&["(untagged)"]], vec![note("team")]),
+            (by_team, &[&["(untagged)"], &["data"]], none.clone()),
+            (r#"sum(SUM{team!="data"}[30d]))"#, &[&[]], none.clone()),
+            (two, &[], vec![note("team"), note("job")]),
+            (two, &[&["(untagged)"]], vec![note("team")]),
+            (r#"sum by ("tag:team") (SUM[30d]))"#, &[], none.clone()),
+        ] {
+            assert_eq!(infos(query, rows), expected, "{query}, {rows:?}");
+        }
+        // Nothing is reported yet, so nothing is read.
+        let by_team = by_team.replace("SUM", "sum_over_time(costql:effective");
+        let unread = ready(asked(&by_team, Times::instant(DECEMBER), 10_000), &[]);
+        assert!(unread.statement().is_none());
+        assert_eq!(unread.answer(None).infos, none);
     }
 
     /// What speaks of single series is that of the series that stay.

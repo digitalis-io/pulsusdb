@@ -39,7 +39,7 @@ use costql_query::{
     DECEMBER, FIRST_QUERY, Ledger, NOVEMBER, OF_BOTH, Times, batch, body, get, path, questions,
     rows_read, said_of,
 };
-use costql_tags::{TENANTS, by_name, by_owner, by_team, november};
+use costql_tags::{TENANTS, by_name, by_owner, by_plain_team, by_team, november, of_plain_team};
 use costql_whole_bills::{
     asked_of_november, asked_of_revised, correction, revised, strays, without_december,
 };
@@ -412,7 +412,13 @@ async fn every_server_gives_the_same_tags() {
         spawn(&cluster, port_b, &cluster.node_b, &[]),
         spawn(&cluster, port_c, &cluster.node_c, &[]),
     ];
-    for asked in [by_team(), by_owner(), by_name()] {
+    for asked in [
+        by_team(),
+        by_owner(),
+        by_name(),
+        by_plain_team(),
+        of_plain_team(),
+    ] {
         for (i, server) in servers.iter().enumerate() {
             for tenant in &TENANTS[..2] {
                 let reply = get(server.port, tenant.name, &path(&asked.query, asked.times));
@@ -441,6 +447,12 @@ async fn every_server_gives_the_same_tags() {
             for (route, matches, data, statements) in [
                 ("label/__name__/values", &[][..], NAMES.to_owned(), 0),
                 ("labels", &[OF_EFFECTIVE], labels_with(keys), 1),
+                (
+                    "label/team/values",
+                    &[OF_EFFECTIVE],
+                    teams.replace('[', r#"["(untagged)","#),
+                    1,
+                ),
                 (
                     "label/U__tag_3a_team/values",
                     &[OF_EFFECTIVE],

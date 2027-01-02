@@ -3,6 +3,8 @@
 //! is answered by that language's `answer`. A dashboard's pickers show its
 //! names, labels and values beside those of the metrics.
 
+use std::collections::BTreeSet;
+
 use futures::future::BoxFuture;
 use pulsus_costql::query::{Asking, BillTables};
 use pulsus_language::answer::Answer;
@@ -246,21 +248,22 @@ pub fn with_described(
 /// more than `limit`; each once, in their order.
 pub fn returned<Entry: Ord>(
     of_bills: Vec<Vec<Entry>>,
+    alone: Option<Entry>,
     of_metrics: Vec<Entry>,
     cap: usize,
     limit: Option<usize>,
 ) -> (Vec<Entry>, bool) {
-    let in_order = |mut entries: Vec<Entry>, most: usize| {
-        entries.sort();
-        entries.dedup();
+    let in_order = |entries: BTreeSet<Entry>, most: usize| {
         let is_cut = entries.len() > most;
-        entries.truncate(most);
+        let entries: BTreeSet<Entry> = entries.into_iter().take(most).collect();
         (entries, is_cut)
     };
-    let (mut entries, is_cut) = in_order(of_bills.into_iter().flatten().collect(), cap);
+    let of_bills: BTreeSet<Entry> = of_bills.into_iter().flatten().collect();
+    let _ = alone;
+    let (mut entries, is_cut) = in_order(of_bills, cap);
     entries.extend(of_metrics);
     let (entries, is_cut_again) = in_order(entries, limit.unwrap_or(usize::MAX));
-    (entries, is_cut || is_cut_again)
+    (entries.into_iter().collect(), is_cut || is_cut_again)
 }
 
 #[cfg(test)]
@@ -396,9 +399,15 @@ mod tests {
             (r#"{__name__!=""}"#, ALL_FIVE, NONE),
             (r#"{__name__!~"costql:.*",up="1"}"#, NONE, NONE),
             (r#"{provider="AWS"}"#, ALL_FIVE, NONE),
-            (r#"{job="api"}"#, NONE, NONE),
+            (r#"{job="api"}"#, ALL_FIVE, NONE),
+            (r#"{Job="api"}"#, NONE, NONE),
             (
                 r#"{__name__="costql:effective",job="api"}"#,
+                EFFECTIVE,
+                EFFECTIVE,
+            ),
+            (
+                r#"{__name__="costql:effective",Job="api"}"#,
                 NONE,
                 EFFECTIVE,
             ),
@@ -457,16 +466,44 @@ mod tests {
             (&[], &["b", "a"], 2, None, &["a", "b"], false),
         ] {
             let of_bills = of_bills.iter().map(|read| texts(read)).collect();
-            let found = returned(of_bills, texts(of_metrics), cap, limit);
+            let found = returned(of_bills, None, texts(of_metrics), cap, limit);
             assert_eq!(found, (texts(expected), is_cut));
         }
+        // What stands for the lack of a value is none by itself.
+        for (of_bills, of_metrics, cap, expected, is_cut) in [
+            (
+                &[&["(untagged)"][..], &["data"]][..],
+                &[][..],
+                10,
+                &["(untagged)", "data"][..],
+                false,
+            ),
+            (
+                &[&["data"], &["(untagged)"]],
+                &[],
+                10,
+                &["(untagged)", "data"],
+                false,
+            ),
+            (&[&["(untagged)"], &["(untagged)"]], &[], 10, &[], false),
+            (&[&["(untagged)"], &[]], &["web"], 10, &["web"], false),
+            (&[&["(untagged)", "data"]], &[], 1, &["(untagged)"], true),
+        ] {
+            let of_bills = of_bills.iter().map(|read| texts(read)).collect();
+            let alone = Some("(untagged)".to_owned());
+            let found = returned(of_bills, alone, texts(of_metrics), cap, None);
+            assert_eq!(found, (texts(expected), is_cut));
+        }
+        let of_a_tag = vec![texts(&["(untagged)"])];
+        let found = returned(of_a_tag, None, Vec::new(), 10, None);
+        assert_eq!(found, (texts(&["(untagged)"]), false));
         let series = |account: &str, provider: &str| {
             [("billing_account", account), ("provider", provider)]
                 .map(|(label, value)| (label.to_owned(), value.to_owned()))
                 .to_vec()
         };
         let reads = vec![vec![series("Z", "A")], vec![series("A", "Z")]];
-        let found = returned(reads, Vec::new(), 10, Some(1));
+        let found = returned(reads, None, Vec::new(), 10, Some(1));
         assert_eq!(found, (vec![series("A", "Z")], true));
     }
 

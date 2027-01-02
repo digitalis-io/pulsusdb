@@ -3817,7 +3817,7 @@ impl MetricsEngine {
         }
         names.extend(lists.own.iter().map(|label| label.to_string()));
         let names = names.into_iter().collect();
-        Ok(returned(lists.texts(), names, lists.cap, limit))
+        Ok(returned(lists.texts(), None, names, lists.cap, limit))
     }
 
     /// Issue #472. `label_values("__name__", …)`: the distinct metric names
@@ -3920,7 +3920,7 @@ impl MetricsEngine {
             let names = listed(filters, &self.language_tenants.languages_of(tenant))?;
             let mut stored = self.discovery_metric_names(tenant, filters, window).await?;
             stored.extend(names.into_iter().map(str::to_owned));
-            return Ok(returned(Vec::new(), stored, 0, limit));
+            return Ok(returned(Vec::new(), None, stored, 0, limit));
         }
         let lists = self.lists(tenant, filters, lists::Wanted::Values(name), window, limit)?;
         let stored = self.label_discovery(tenant, Some(name), filters, window);
@@ -3933,7 +3933,8 @@ impl MetricsEngine {
             }
         }
         let values = values.into_iter().collect();
-        Ok(returned(lists.texts(), values, lists.cap, limit))
+        let alone = lists.alone.map(str::to_owned);
+        Ok(returned(lists.texts(), alone, values, lists.cap, limit))
     }
 
     /// `GET|POST /api/v1/series` (issue #32): every matching series' full
@@ -3967,7 +3968,7 @@ impl MetricsEngine {
                 pairs
             })
             .collect();
-        Ok(returned(lists.entries, series, lists.cap, limit))
+        Ok(returned(lists.entries, None, series, lists.cap, limit))
     }
 
     /// `GET|POST /api/v1/query_exemplars` (issue #501 part 2): the stored

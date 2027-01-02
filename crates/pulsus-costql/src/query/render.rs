@@ -7,6 +7,7 @@ use pulsus_model::MatchOp;
 use super::bills::Picked;
 use super::question::Question;
 use super::registry::{Amount, NamedLabel, Source, Value, telling};
+use super::tags::TagPart;
 use super::{Asking, BillTables, tags};
 use crate::catalogue::{DateBasis, Span, bills_reported, published_batches, sources_reported};
 use crate::coverage::{Levels, Side, Tells};
@@ -237,6 +238,10 @@ pub(super) struct Reads<'a> {
     amount: &'static Amount,
     /// Those of the tags, in the order of the parameters `tag_0` and so on.
     keys: Vec<&'a str>,
+    /// The plain labels, in the order of `plain_0` and so on.
+    plain: Vec<&'a str>,
+    /// Whether the label of each key is read.
+    lists_keys: bool,
 }
 
 impl<'a> Reads<'a> {
@@ -247,19 +252,41 @@ impl<'a> Reads<'a> {
     ) -> Reads<'a> {
         let of_filters = filters.iter().map(|(named, ..)| named);
         let all = || labels.iter().chain(of_filters.clone());
-        let mut keys = Vec::new();
+        let (mut keys, mut plain) = (Vec::new(), Vec::new());
         for named in all() {
-            let is_tag = matches!(named.label.value.source, Source::Tag(_));
-            if is_tag && !keys.contains(&named.key()) {
-                keys.push(named.key());
+            let read = match named.label.value.source {
+                Source::Tag(TagPart::Plain) => &mut plain,
+                Source::Tag(_) => &mut keys,
+                _ => continue,
+            };
+            if !read.contains(&named.key()) {
+                read.push(named.key());
             }
         }
-        Reads { amount, keys }
+        Reads {
+            amount,
+            keys,
+            plain,
+            lists_keys: false,
+        }
+    }
+
+    /// The same, and the label of each key.
+    pub(super) fn with_keys(self) -> Reads<'a> {
+        Reads {
+            lists_keys: true,
+            ..self
+        }
     }
 
     /// The parts of its `WITH`, each once.
     fn parts(&self) -> Vec<String> {
-        tags::parts(self.keys.len()).collect()
+        let read = tags::Read {
+            keys: self.keys.len(),
+            plain: self.plain.len(),
+            labels: self.lists_keys,
+        };
+        read.parts()
     }
 
     /// The same before a `SELECT` that has no other.
@@ -271,8 +298,13 @@ impl<'a> Reads<'a> {
     }
 
     pub(super) fn parameters(&self) -> impl Iterator<Item = (String, String)> {
-        let keys = self.keys.iter().enumerate();
-        keys.map(|(i, key)| (format!("tag_{i}"), (*key).to_owned()))
+        let numbered = |name: &'static str, keys: &[&str]| {
+            let keys = keys.iter().enumerate();
+            let keys = keys.map(move |(i, key)| (format!("{name}_{i}"), (*key).to_owned()));
+            keys.collect::<Vec<_>>()
+        };
+        let of_keys = numbered("tag", &self.keys);
+        of_keys.into_iter().chain(numbered("plain", &self.plain))
     }
 
     /// A label's value: the empty text where a line has none.
@@ -280,7 +312,11 @@ impl<'a> Reads<'a> {
         match named.label.value.source {
             Source::Column(column) => format!("ifNull({column}, '')"),
             Source::Tag(part) => {
-                let number = self.keys.iter().position(|key| *key == named.key());
+                let read = match part {
+                    TagPart::Plain => &self.plain,
+                    _ => &self.keys,
+                };
+                let number = read.iter().position(|key| *key == named.key());
                 part.expression(number.unwrap_or_default())
             }
             Source::BillMonth => format!(
@@ -432,6 +468,8 @@ mod tests {
     use crate::query::{Asked, BillTables, Next, compile};
 
     const PLANNED: &str = include_str!("../../tests/files/cost_points.sql");
+    const PLANNED_BY_PLAIN_LABEL: &str =
+        include_str!("../../tests/files/cost_points_by_plain_label.sql");
     const PLANNED_BY_TAG: &str = include_str!("../../tests/files/cost_points_by_tag.sql");
     const REPORTED: &str = include_str!("../../tests/files/statements.sql");
 
@@ -644,6 +682,79 @@ mod tests {
             let line = format!("\n              AND {line}\n            GROUP BY");
             assert!(filtered.sql.contains(&line), "{}", filtered.sql);
         }
+    }
+
+    /// T3 of query plan 8.
+    #[test]
+    fn the_text_of_a_question_by_plain_label() {
+        let of_november = |query: &str, tables: &BillTables| {
+            costs(query, Times::instant(DECEMBER), tables, &as_they_came())
+        };
+        let by = |labels: &str, filters: &str| {
+            format!("sum by ({labels}) (sum_over_time(costql:effective{filters}[30d]))")
+        };
+        let planned = PLANNED_BY_PLAIN_LABEL.trim_end();
+        let by_team = of_november(&by("team", ""), &single());
+        assert_eq!(by_team.sql, planned);
+        assert_eq!(texts(&by_team.parameters)[12..], [("plain_0", "team")]);
+        let on_cluster = of_november(&by("team", ""), &cluster()).sql;
+        let by_tag = |tables: &BillTables| of_november(&by(r#""tag:team""#, ""), tables).sql;
+        let (_, after) = planned.split_once(" AS labels,").expect("the labels");
+        let single_tail = by_tag(&single());
+        assert!(single_tail.ends_with(after), "{single_tail}");
+        let (_, after) = on_cluster.split_once(" AS labels,").expect("the labels");
+        assert!(by_tag(&cluster()).ends_with(after));
+
+        // Each part once, by the order in which the query names the labels.
+        let two = of_november(&by(r#"team, env, "tag:Team""#, r#"{team="x"}"#), &single());
+        let count = |text: &str| two.sql.matches(text).count();
+        for (text, times) in [
+            (" AS fold", 1),
+            (" AS plain_text_0", 1),
+            (" AS plain_text_1", 1),
+            (" AS plain_text_2", 0),
+            (" AS tag_0", 1),
+            (" AS tag_value", 1),
+            (" AS label_of", 0),
+        ] {
+            assert_eq!(count(text), times, "{text}");
+        }
+        let labels = "SELECT [tag_value(tag_0), tag_type(tag_0), tag_state(tag_0), plain_0, \
+                      plain_1, ifNull(BillingCurrency";
+        assert!(two.sql.contains(labels), "{}", two.sql);
+        assert_eq!(
+            texts(&two.parameters)[12..],
+            [
+                ("tag_0", "Team"),
+                ("plain_0", "team"),
+                ("plain_1", "env"),
+                ("match_0", "x"),
+            ]
+        );
+        let reads_team = [by("team", ""), by("provider", r#"{team="x"}"#)];
+        for query in reads_team {
+            assert!(!of_november(&query, &single()).sql.contains("team"));
+        }
+
+        // A charge always has a value, so a filter needs nothing beside it.
+        for (filter, condition) in [
+            (r#"team="a""#, "plain_0 = {match_0:String}"),
+            (r#"team!="a""#, "plain_0 != {match_0:String}"),
+            (r#"team=~"a""#, "match(plain_0, {match_0:String})"),
+            (r#"team!~"a""#, "NOT match(plain_0, {match_0:String})"),
+        ] {
+            let filtered = of_november(&by("provider", &format!("{{{filter}}}")), &single());
+            let line = format!("\n              AND {condition}\n");
+            assert!(filtered.sql.contains(&line), "{filter}: {}", filtered.sql);
+        }
+
+        let invoice = of_bills(
+            "sum by (team) (sum_over_time(costql:invoice[30d]))",
+            &single(),
+        );
+        let labels = "SELECT [plain_0, ifNull(BillingCurrency, '')";
+        assert!(invoice.sql.contains(labels), "{}", invoice.sql);
+        assert!(texts(&invoice.parameters).contains(&("plain_0", "team")));
     }
 
     /// T9: how far each source has reported.
