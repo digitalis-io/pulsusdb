@@ -361,6 +361,14 @@ pub struct InnerChart {
     pub step_ms: i64,
 }
 
+impl InnerChart {
+    /// Whether both have the same points. `0` and `-0` are equal, but as they
+    /// are written they differ, and `x / 0` and `x / -0` do too.
+    fn is_the_same(&self, other: &Self) -> bool {
+        self == other && self.expr.to_string() == other.expr.to_string()
+    }
+}
+
 /// A planned subquery `inner[range:step] (offset o)? (@ t)?` — only ever
 /// built as a range-function argument (a bare top-level subquery stays an
 /// error, mirroring the bare-`MatrixSelector` arm). `at_ms` is resolved
@@ -1240,8 +1248,8 @@ pub struct QueryPlan {
     pub charts: Box<[InnerChart]>,
     /// Issue #1171: [`plan_with_charts`] gives this query a chart.
     pub can_chart: bool,
-    /// Issue #1171: this is the plan of an [`InnerChart`], set by who plans
-    /// it. It is read as it is written, and its series keep the names that
+    /// Issue #1171: this is the plan of an [`InnerChart`], from
+    /// [`plan_chart`]. It is read as it is written, and its series keep the names that
     /// the end of a query takes away.
     pub inner: bool,
 }
@@ -1303,14 +1311,43 @@ struct Planner {
     uses_duration_expr: std::cell::Cell<bool>,
     /// Issue #964 part 3a: [`QueryPlan::match_nodes`] before the range test.
     match_nodes: bool,
-    /// [`PlanParams::last_step_ms`].
-    last_step_ms: i64,
+    /// Issue #1171: the selectors walked, with those that are a chart's.
+    selectors_walked: usize,
+    /// Issue #1171: when what is being walked is worked out.
+    moments: Moments,
     charts: Charts,
     /// Issue #1171: what was walked means the whole request's times, which a
     /// chart of its own would take for its own: `start()`, `end()`, `range()`
     /// or `step()`, behind an `@` or in a duration too. A `Cell` because the
     /// fields are resolved through `&Planner`.
     request_time: std::cell::Cell<bool>,
+}
+
+/// Issue #1171: the moments at which an expression is worked out: the query's
+/// steps, or those that the windows around it need.
+#[derive(Clone, Copy)]
+struct Moments {
+    first_ms: i64,
+    last_ms: i64,
+    /// The most that one is after the one before.
+    apart_ms: i64,
+}
+
+impl Moments {
+    /// Seen from a window with its own `@`, there is one.
+    fn seen_from(self, at_ms: Option<i64>) -> Self {
+        at_ms.map_or(self, |at_ms| Moments {
+            first_ms: at_ms,
+            last_ms: at_ms,
+            apart_ms: 0,
+        })
+    }
+
+    /// Whether windows of `range_ms` at these moments leave no time between
+    /// them.
+    fn without_gaps(self, range_ms: i64) -> bool {
+        self.first_ms == self.last_ms || self.apart_ms <= range_ms
+    }
 }
 
 /// Issue #1171: what the planner knows of the query's charts.
@@ -1337,7 +1374,12 @@ impl Planner {
             subquery_depth: 0,
             uses_duration_expr: std::cell::Cell::new(false),
             match_nodes: false,
-            last_step_ms: params.last_step_ms(),
+            selectors_walked: 0,
+            moments: Moments {
+                first_ms: params.start_ms,
+                last_ms: params.last_step_ms(),
+                apart_ms: params.step_ms,
+            },
             charts: Charts {
                 wanted: with_charts,
                 ..Charts::default()
@@ -1394,6 +1436,7 @@ impl Planner {
                 total_offset_ms: self.ctx.total_offset_ms + offset_ms,
             },
         };
+        self.selectors_walked += 1;
         let id = self.selectors.len();
         self.selectors.push(SelectorSpec {
             id,
@@ -1496,6 +1539,14 @@ pub fn plan_with_charts(expr: &Expr, params: PlanParams) -> Result<QueryPlan, Pr
 pub fn plan_chart(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
     let mut planned = plan_with_charts(expr, params)?;
     planned.inner = true;
+    // In a subquery's path the buckets are kept ([`detect_histogram_stats`]),
+    // and a chart is always in one. The samples are read, as they are under
+    // such a function anywhere.
+    for spec in &mut planned.selectors {
+        if std::mem::take(&mut spec.histogram_stats) {
+            spec.rollup_use = None;
+        }
+    }
     Ok(planned)
 }
 
@@ -2501,11 +2552,13 @@ fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<RangeSource
         },
     };
     planner.subquery_depth += 1;
-    let before = (planner.selectors.len(), planner.match_nodes);
+    let before = Before::of(planner);
+    planner.moments = moments_inside(planner.moments, (range_ms, step_ms), offset, at_ms);
     let request_time = planner.request_time.take();
     let inner = plan_expr(planner, &sq.expr);
     planner.subquery_depth -= 1;
     planner.ctx = saved;
+    let inside = std::mem::replace(&mut planner.moments, before.moments);
     let inner = Box::new(inner?);
 
     let window = SubqueryPlan {
@@ -2515,18 +2568,64 @@ fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<RangeSource
         offset_ms: offset,
         at_ms,
     };
-    let chart = inner_chart(planner, sq, &window, before.0);
+    let chart = inner_chart(planner, sq, &window, (&before, inside));
     planner
         .request_time
         .set(planner.request_time.get() || request_time);
     Ok(match chart {
         Some(chart) => {
-            planner.selectors.truncate(before.0);
-            planner.match_nodes = before.1;
+            planner.selectors.truncate(before.selectors);
+            planner.match_nodes = before.match_nodes;
             RangeSource::Chart(Box::new(chart))
         }
         None => RangeSource::Subquery(Box::new(window)),
     })
+}
+
+/// What a [`Planner`] had before it walked the inside of a window.
+struct Before {
+    selectors: usize,
+    selectors_walked: usize,
+    charts: usize,
+    match_nodes: bool,
+    moments: Moments,
+}
+
+impl Before {
+    #[inline(never)]
+    fn of(planner: &Planner) -> Self {
+        Before {
+            selectors: planner.selectors.len(),
+            selectors_walked: planner.selectors_walked,
+            charts: planner.charts.made.len(),
+            match_nodes: planner.match_nodes,
+            moments: planner.moments,
+        }
+    }
+}
+
+/// The moments of what stands inside a window of `range_ms` and `step_ms`,
+/// itself worked out at `around`.
+#[inline(never)]
+fn moments_inside(
+    around: Moments,
+    (range_ms, step_ms): (i64, i64),
+    offset_ms: i64,
+    at_ms: Option<i64>,
+) -> Moments {
+    let around = around.seen_from(at_ms);
+    let inside = window_moments(
+        around.first_ms,
+        around.last_ms,
+        range_ms,
+        offset_ms,
+        step_ms,
+    );
+    Moments {
+        first_ms: inside.first_ms,
+        last_ms: inside.last_ms,
+        apart_ms: step_ms + (around.apart_ms - range_ms).max(0),
+    }
 }
 
 /// An inner chart whose first and last moment are less than this apart is no
@@ -2534,15 +2633,17 @@ fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<RangeSource
 const LEAST_CHART_MS: i64 = 10_800_000;
 
 /// Issue #1171, the one place that decides it: the chart that `window`, just
-/// planned, is read from, if charts are wanted and it has one. `selectors` is
-/// how many there were before it. Out of [`plan_subquery`] for the reason of
-/// [`resolve_subquery_fields`].
+/// planned, is read from, if charts are wanted and it has one. `before` is what
+/// there was before it, and `inside` are the moments of what stands in it. A
+/// window inside another is asked at the moments of that one, and has its
+/// chart where the other has none; a chart reads those inside it itself. Out
+/// of [`plan_subquery`] for the reason of [`resolve_subquery_fields`].
 #[inline(never)]
 fn inner_chart(
     planner: &mut Planner,
     sq: &SubqueryExpr,
     window: &SubqueryPlan,
-    selectors: usize,
+    (before, inside): (&Before, Moments),
 ) -> Option<ChartWindow> {
     let &SubqueryPlan {
         range_ms,
@@ -2551,32 +2652,25 @@ fn inner_chart(
         at_ms,
         ..
     } = window;
-    let (from_ms, to_ms) = match at_ms {
-        Some(at_ms) => (at_ms, at_ms),
-        None => (planner.start_ms, planner.last_step_ms),
-    };
-    let moments = window_moments(from_ms, to_ms, range_ms, offset_ms, step_ms);
-    let reads_a_metric = planner.selectors.len() > selectors;
-    let without_gaps = from_ms == to_ms || planner.step_ms <= range_ms;
-    let is_a_chart = planner.subquery_depth == 0
-        && reads_a_metric
-        && without_gaps
+    let is_a_chart = planner.selectors_walked > before.selectors_walked
+        && before.moments.seen_from(at_ms).without_gaps(range_ms)
         && !planner.request_time.get()
-        && moments.last_ms - moments.first_ms >= LEAST_CHART_MS;
+        && inside.last_ms - inside.first_ms >= LEAST_CHART_MS;
     planner.charts.possible |= is_a_chart;
     if !(is_a_chart && planner.charts.wanted) {
         return None;
     }
     let wanted = InnerChart {
         expr: (*sq.expr).clone(),
-        start_ms: moments.first_ms,
-        end_ms: moments.last_ms,
+        start_ms: inside.first_ms,
+        end_ms: inside.last_ms,
         step_ms,
     };
     let made = &mut planner.charts.made;
+    made.truncate(before.charts);
     let chart = made
         .iter()
-        .position(|chart| *chart == wanted)
+        .position(|chart| chart.is_the_same(&wanted))
         .unwrap_or(made.len());
     if chart == made.len() {
         made.push(wanted);

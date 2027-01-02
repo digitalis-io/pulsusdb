@@ -214,7 +214,8 @@ fn levels_id(levels: Option<&Levels>) -> u64 {
     hasher.finish().max(1)
 }
 
-/// [`pulsus_promql::plan`], or [`pulsus_promql::plan_with_charts`].
+/// [`pulsus_promql::plan`], [`pulsus_promql::plan_with_charts`], or
+/// [`pulsus_promql::plan_chart`].
 type Planner = fn(&Expr, PlanParams) -> Result<QueryPlan, PromqlError>;
 
 /// The only planner call in the metrics read path.
@@ -291,8 +292,7 @@ impl MetricsEngine {
         grid: &MetricQueryParams,
         levels: Option<&Arc<Levels>>,
     ) -> Result<Planned, ReadError> {
-        let mut plan = self.plan(pulsus_promql::plan_with_charts, &chart.expr, grid)?;
-        plan.inner = true;
+        let plan = self.plan(pulsus_promql::plan_chart, &chart.expr, grid)?;
         let width = range_width(levels.map(Arc::as_ref), grid);
         Ok(Self::planned(
             levels.cloned(),
