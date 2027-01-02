@@ -1665,8 +1665,9 @@ A window that is complete and has no charges has no point, and is not listed. Th
 | More rows to read than `PULSUS_COST_MAX_ROWS_READ` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the query reads more than 1000000000 rows (PULSUS_COST_MAX_ROWS_READ); choose a shorter range or add a filter` |
 | The database was built without CostQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CostQL` |
 | No server of a shard answers, or all of them lag | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every bill line can be read now; send it again` |
+| The connection to ClickHouse breaks, also while rows arrive | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 
-If a database server goes away while it is sending its rows, the answer can be a `500` `internal` in place of that `503`; it is never a part of the cost.
+A cost of which not everything could be read is never answered in part.
 
 The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. With `X-Pulsus-Explain` they are the stages `cost_sources` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
 
@@ -1698,7 +1699,7 @@ sum(sum_over_time(carbonql:emissions[$__range]))
 
 The two bases are two ways to count the same emissions, so they are never added.
 
-**The months.** Clouds report whole months. A month counts, whole, when the range holds more than half of it in UTC, or exactly its first half. Asked on 28 December, when no cloud has published December:
+**The months.** Clouds report whole months, and those of February 1970 and later can be asked for. A month counts, whole, when the range holds more than half of it in UTC, or exactly its first half. Asked on 28 December, when no cloud has published December:
 
 | Range | Months that count | First warning |
 |---|---|---|
@@ -1747,7 +1748,7 @@ A range that ends less than five minutes ago, or later, ends at the last publish
 | `negative` | `market: holds negative figures (aws)` |
 | `gas` | `market: 2 kg are labelled CO2 (oci)` |
 
-A warning names three accounts and then how many more there are; the note has them all. The other members of `carbon` are `unit`, `months`, those from which each basis has a figure, and `methods`, the method versions of each provider. An answer cannot know that a cloud has published a month early and nobody has sent it yet: that is `not yet published` too.
+A warning names three accounts and then how many more there are, and none where the same holds for every account that publishes the basis; the note has them all. What holds for several bases is said once. The other members of `carbon` are `unit`, `months`, those from which each basis has a figure, and `methods`, the method versions of each provider. An answer cannot know that a cloud has published a month early and nobody has sent it yet: that is `not yet published` too.
 
 **What is answered.** `sum_over_time` of `carbonql:emissions` over a range, by itself or in one `sum`, `sum by` or `sum without`, as an instant query. Everything else is refused, never answered in part:
 
@@ -1767,6 +1768,7 @@ A warning names three accounts and then how many more there are; the note has th
 | `sum without (kind) (…)`, or `(months)` | `422` | `execution` | `UNIT_MISMATCH: sum without (kind) would add figures of different kinds` |
 | More series than `PULSUS_CARBON_MAX_SERIES` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the answer has more than 10000 series (PULSUS_CARBON_MAX_SERIES); group by fewer labels` |
 | Not every row of a delivery that counts could be read | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every row of the figures can be read now; send it again` |
+| The connection to ClickHouse breaks, also while rows arrive | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 | The database was built without CarbonQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CarbonQL` |
 
 Each query is at most two statements to ClickHouse: who has delivered what, then the figures. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `carbonql:` is stored, and cannot be read by that name here.
