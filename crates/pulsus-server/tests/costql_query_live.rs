@@ -290,7 +290,7 @@ async fn limits_and_refusals() {
     let noon = Times::At(day(33) + 12 * HOUR);
     let bad = |range: &str| {
         let query = format!(
-            "sum(sum_over_time(costql:effective{{billing_account=~\"a{{1001}}\"}}[{range}]))"
+            "sum(sum_over_time(costql:effective{{billing_account=\"A\",sub_account=~\"a{{1001}}\"}}[{range}]))"
         );
         get(server.port, "four", &path(&query, noon))
     };
@@ -1327,6 +1327,8 @@ async fn up_to_the_last_reported_day() {
                 complete("half-1", day(13), day(15), ""),
             ],
         ),
+        // Nothing of this account has ever come.
+        (r#"{billing_account="B"}"#, vec![waits("S8")]),
         (
             r#"{billing_account="A"}"#,
             vec![complete(
@@ -1355,6 +1357,15 @@ async fn up_to_the_last_reported_day() {
     ]
     .concat();
     assert_cases(&server, "others", "", &of_others, true);
+    // What S1's newest manifest says, in each tenant.
+    let query = path(FIRST_QUERY, FIRST);
+    for (tenant, granularity) in [("cases", "day"), ("others", "hour")] {
+        let shown = shown(&get(server.port, tenant, &query));
+        let sources = shown["cost"]["complete_until"].as_array();
+        let mut sources = sources.expect("the sources").iter();
+        let first = sources.find(|source| source["source_id"] == "S1");
+        assert_eq!(first.expect("S1")["granularity"], granularity, "{tenant}");
+    }
 }
 
 /// T13, a source that is new, and one of which an account sends nothing.
