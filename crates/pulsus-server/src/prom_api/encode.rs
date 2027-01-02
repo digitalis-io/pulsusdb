@@ -951,10 +951,7 @@ pub(crate) fn query_response_annotated(
                 "{{\"status\":\"success\",\"data\":{{\"resultType\":\"{kind}\",\"result\":["
             );
             let suffix = explain_suffix("]".to_string(), explain.as_ref());
-            let (member, facts) = (
-                json_string(answer.language.member),
-                json_string(&answer.facts),
-            );
+            let (member, facts) = (json_string(answer.language.member), answer.facts);
             let suffix = format!("{suffix}}}{annos},{member}:{facts}}}");
             json_response(stream_array(
                 prefix.into_bytes(),

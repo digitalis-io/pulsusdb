@@ -2,6 +2,7 @@
 //! engine.
 
 use pulsus_clickhouse::{ChError, ChRow};
+use pulsus_costql::coverage::ReportedRow;
 use pulsus_costql::errors::CostError;
 use pulsus_costql::query::render::Statement;
 use pulsus_costql::query::{Asked, Asking};
@@ -63,7 +64,7 @@ impl MetricsEngine {
         expr: &Expr,
         tenant: &Tenant,
         planned: Planned,
-        explain: Option<&mut Trace>,
+        mut explain: Option<&mut Trace>,
         facts: Option<&mut QueryFacts>,
     ) -> Result<(QueryResult, Annotations), ReadError> {
         let tables = self.bills.as_deref().ok_or(CostError::NotBuilt)?;
@@ -73,7 +74,19 @@ impl MetricsEngine {
         };
         let parameters = &self.language_parameters;
         let asked = (language.compile)(expr, &planned.plan, parameters, &asking)?;
-        let mut compiled = asked.compiled(&[])?;
+        let sources = asked.sources();
+        if let Some(trace) = explain.as_deref_mut() {
+            trace.language(language.sources, sources);
+        }
+        // Its rows decide the next statement.
+        self.lead();
+        let mut rows: Vec<ReportedRow> = Vec::new();
+        self.read_language(&asked, sources.clone(), |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .await?;
+        let mut compiled = asked.compiled(&rows)?;
         let budget = SampleBudget::new(self.limits().max_samples());
         if let Some(costs) = compiled.statement().cloned() {
             if let Some(trace) = explain {

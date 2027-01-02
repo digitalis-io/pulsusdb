@@ -1599,11 +1599,11 @@ sum by (provider) (sum_over_time(costql:effective[$__range]))
 | `AWS` | `JPY` | `1234` |
 | `AWS` | `USD` | `30.50` |
 
-```json
-{"status":"success","data":{"resultType":"vector","result":[{"metric":{"billing_currency":"GBP","cost_basis":"effective","cost_kind":"money","cost_origin":"provider","currency":"GBP","provider":"GCP"},"value":[1796083200,"330.01"]}]},"infos":["published bills only: a day a provider has not reported yet is missing here, not zero"],"cost":{"attribution":"charge_start"}}
-```
+Each answer says up to when its costs are complete. On 3 December at 12:00, a panel over the last 3 days and 12 hours asks `sum by (billing_account) (sum_over_time(costql:effective{billing_account="A"}[$__range]))`. Google has reported to 2 December 08:00:
 
-The JSON shows one of the three series. The member `cost` says that a charge counts on the day it starts.
+```json
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{"billing_account":"A","billing_currency":"GBP","cost_basis":"effective","cost_kind":"money","cost_origin":"provider","currency":"GBP"},"value":[1796299200,"56.00"]}]},"warnings":["data complete to 2026-12-02T08:00:00Z (gcp-main)"],"cost":{"attribution":"charge_start","complete_until":[{"source_id":"gcp-main","granularity":"hour","from":"2026-11-02T00:00:00Z","until":"2026-12-02T08:00:00Z"}],"windows":[{"t":1796299200,"from":"2026-11-30T00:00:00Z","until":"2026-12-02T08:00:00Z"}]}}
+```
 
 **The amounts.** They are added up as decimal numbers and rounded once, half to even, to the decimals of the currency: two for most, none for `JPY`, three for `KWD`. Different currencies are never added together: `sum(…)` gives one series for each.
 
@@ -1611,8 +1611,35 @@ The JSON shows one of the three series. The member `cost` says that a charge cou
 |---|---|
 | `costql:billed` | `BilledCost` |
 | `costql:effective` | `EffectiveCost` |
+| `costql:list` | `ListCost` |
+| `costql:contracted` | `ContractedCost` |
+
+A provider may leave out the list and the contracted cost. A point whose window has a charge without the amount asked for is not shown, and a warning says so.
 
 **The time.** A point at time T with a range of one day has the charges that start from T less a day up to, and not including, T. So in a chart with a step of one day, `sum_over_time(costql:effective[$__interval])`, the cost of 20 November stands at 21 November 00:00. A window without charges has no point. `offset` and `@` work as for a metric.
+
+**Up to when costs are complete.** A source that is sent by day (§11.3) is complete from its first reported day up to its **cutoff**. A figure holds only what is complete for every source that can be in it, so a total of two sources ends at the earlier cutoff, for both. Costs of any other source are shown as they came, and a warning names it.
+
+| A window that | In a chart whose range is longer than its step | Elsewhere |
+|---|---|---|
+| is complete | has its point | has its point |
+| is complete in part | has no point | has a point of the complete part, listed in `cost.windows` |
+| is not complete | has no point | has no point |
+
+| Member of `cost` | |
+|---|---|
+| `attribution` | `charge_start`: a charge counts on the day it starts |
+| `complete_until` | Each source that can be in the answer: `source_id`, `granularity`, and `from` and `until`, between which it is complete; both `null` if that is not known |
+| `windows` | The windows that were shortened: the point's time `t`, and what it holds, `from` and `until`. Left out when there are none |
+| `unknown` | Points that are not shown: the series' `labels`, the time `t` of the first, and the `reason`. Left out when there are none |
+
+| `reason` | |
+|---|---|
+| `not_yet_reported` | The window ends after the cutoff |
+| `incomplete_source` | The window begins before the first complete day |
+| `basis_unavailable` | A charge in the window lacks the amount asked for |
+
+A window that is complete and has no charges has no point, and is not listed. The warnings say the same in words: `data complete to 2026-12-02T08:00:00Z (gcp-main)`, or `azure-main has not reported yet; its costs are not in this answer`. A source that has stopped holds every total that it can be in at its cutoff; a filter leaves it out, as `{billing_account!="B"}`.
 
 **The labels.** A filter (`=`, `!=`, `=~`, `!~`), `sum by` and `sum without` take these. A label without a value is absent from the series, and a filter sees it as the empty text.
 
@@ -1626,7 +1653,7 @@ The JSON shows one of the three series. The member `cost` says that a charge cou
 
 | Asked | HTTP | `errorType` | `error` |
 |---|---|---|---|
-| `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective` |
+| `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective, costql:list, costql:contracted` |
 | `sum by (service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: service is not a label of a cost name; these are: …` |
 | `costql:effective` without a range | `400` | `bad_data` | `INVALID_CONTEXT: costql:effective is read over a range: sum_over_time(costql:effective[$__range])` |
 | A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter` |
@@ -1639,7 +1666,9 @@ The JSON shows one of the three series. The member `cost` says that a charge cou
 | The database was built without CostQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CostQL` |
 | No server of a shard answers, or all of them lag | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every bill line can be read now; send it again` |
 
-The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`. Each query is one statement to ClickHouse, and a range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
+If a database server goes away while it is sending its rows, the answer can be a `500` `internal` in place of that `503`; it is never a part of the cost.
+
+The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. With `X-Pulsus-Explain` they are the stages `cost_sources` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
 
 ## 4. Traces query API
 
