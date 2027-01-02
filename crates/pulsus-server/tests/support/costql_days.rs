@@ -196,6 +196,22 @@ fn texts(values: &[String]) -> String {
 }
 
 impl Books {
+    /// One source with its deliveries.
+    pub fn of_source(&self, source_id: &str) -> Books {
+        let sources = self.sources.iter();
+        let deliveries = self.deliveries.iter();
+        Books {
+            sources: sources
+                .filter(|source| source.source_id == source_id)
+                .cloned()
+                .collect(),
+            deliveries: deliveries
+                .filter(|delivery| delivery.source_id == source_id)
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Stores them for `tenant` with their amounts times `factor`. A delivery
     /// goes to one of `clients`, which are one of each shard.
     pub async fn store(&self, database: &str, clients: &[&ChClient], tenant: &str, factor: i64) {

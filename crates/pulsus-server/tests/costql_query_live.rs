@@ -25,6 +25,7 @@ mod lossy_proxy;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use pulsus_clickhouse::ChClient;
 use pulsus_costql::focus::Version;
 use serde_json::{Value, json};
 
@@ -989,7 +990,7 @@ fn cases() -> (Books, Books) {
         ]
         .concat(),
     };
-    let mut higher = Source::hourly("S1", &["A"], 1);
+    let mut higher = Source::hourly("S1", &["A"], 24);
     let (_, manifest) = higher.manifests.remove(0);
     let manifest = with(&manifest, json!({"mapping_version": 2}));
     higher.manifests.push((2, manifest));
@@ -1032,21 +1033,36 @@ fn not_delivered(from: i64, until: i64) -> String {
     format!("|; not fully delivered: {from} to {until}")
 }
 
+/// Every source is a tenant of its own besides, since an answer has ten
+/// warnings at most.
+async fn store_cases(database: &ScopedDb, client: &ChClient, tenant: &str, books: &Books) {
+    books.store(database.name(), &[client], tenant, 1).await;
+    for source in &books.sources {
+        let id = &source.source_id;
+        let alone = books.of_source(id);
+        let tenant = format!("{tenant}-{id}");
+        alone.store(database.name(), &[client], &tenant, 1).await;
+    }
+}
+
 fn assert_cases(server: &Server, tenant: &str, filter: &str, expected: &[Case], are_all: bool) {
     let query = format!("sum(sum_over_time(costql:effective{filter}[45d]))");
-    let shown = shown(&get(server.port, tenant, &path(&query, Times::At(day(40)))));
-    let found = complete_until(&shown);
-    let warnings = warnings(&shown);
+    let path = path(&query, Times::At(day(40)));
+    let ask = |tenant: &str| shown(&get(server.port, tenant, &path));
+    let of_all = complete_until(&ask(tenant));
     for (id, limits, sentence) in expected {
         let limits = limits.map(|(from, until)| (written(from), written(until)));
-        assert_eq!(found.get(*id), Some(&limits), "{id} {filter} of {tenant}");
+        assert_eq!(of_all.get(*id), Some(&limits), "{id} {filter} of {tenant}");
+        let alone = ask(&format!("{tenant}-{id}"));
+        assert_eq!(complete_until(&alone).get(*id), Some(&limits), "{id} alone");
+        let warnings = warnings(&alone);
         assert!(
             warnings.contains(sentence),
             "{id} {filter}: {sentence}: {warnings:#?}"
         );
     }
     if are_all {
-        assert_eq!(found.len(), expected.len(), "{tenant}: {found:?}");
+        assert_eq!(of_all.len(), expected.len(), "{tenant}: {of_all:?}");
     }
 }
 
@@ -1223,8 +1239,8 @@ async fn up_to_the_last_reported_day() {
         books.store(database.name(), &clients, tenant, factor).await;
     }
     let (one, other) = cases();
-    one.store(database.name(), &clients, "cases", 1).await;
-    other.store(database.name(), &clients, "others", 1).await;
+    store_cases(&database, &client, "cases", &one).await;
+    store_cases(&database, &client, "others", &other).await;
     // B's 14 November of S2, which is missing there, in another dataset.
     let sql = format!(
         "INSERT INTO {database}.cost_publications (tenant_id, epoch, source_id, dataset, \
@@ -1531,7 +1547,7 @@ impl Sender<'_> {
 
 /// The day on which the database believes to be, and its time, in Unix
 /// seconds.
-async fn now(client: &pulsus_clickhouse::ChClient) -> (i64, i64) {
+async fn now(client: &ChClient) -> (i64, i64) {
     let now = texts(client, "SELECT toString(toUnixTimestamp(now())) AS s").await;
     let now: i64 = now[0].parse().expect("a number");
     (now - now % DAY, now)
@@ -1835,11 +1851,7 @@ fn without_a_bill(sender: &Sender<'_>) {
 }
 
 /// None of these creates leaves an import.
-async fn refused_creates(
-    sender: &Sender<'_>,
-    client: &pulsus_clickhouse::ChClient,
-    database: &ScopedDb,
-) {
+async fn refused_creates(sender: &Sender<'_>, client: &ChClient, database: &ScopedDb) {
     let imports = async || {
         let sql = format!(
             "SELECT toString(count()) AS s FROM {database}.cost_imports WHERE tenant_id = '{}'",

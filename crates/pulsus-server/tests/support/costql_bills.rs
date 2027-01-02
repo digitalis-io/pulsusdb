@@ -100,7 +100,7 @@ impl Bill {
                 unsupplied: Vec::new(),
                 resource_id: None,
                 conditions: Vec::new(),
-                account_scope: vec!["A".to_owned(), "B".to_owned()],
+                account_scope: ["A", "B", "C", "D"].map(str::to_owned).to_vec(),
                 first_row: row_count + 1,
                 row_count: lines,
                 stores_lines: false,
