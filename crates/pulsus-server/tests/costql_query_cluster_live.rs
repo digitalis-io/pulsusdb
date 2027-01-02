@@ -197,9 +197,9 @@ async fn a_late_copy_of_a_publication() {
         eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live two-shard cluster");
         return;
     }
-    let port_a: u16 = 31_293;
-    let port_b: u16 = 31_294;
-    let port_c: u16 = 31_295;
+    let port_a: u16 = 31_306;
+    let port_b: u16 = 31_307;
+    let port_c: u16 = 31_308;
     let cluster = Cluster::fresh(pulsus_testkit::test_db("pulsus_costql_query_late_it")).await;
     let clients = [&cluster.node_a.client, &cluster.node_b.client];
     let books = four_sources();

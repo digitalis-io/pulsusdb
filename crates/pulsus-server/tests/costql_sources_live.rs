@@ -335,7 +335,7 @@ async fn a_key_has_one_row_for_good() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_that_changes() {
     skip_unless_live!();
-    let port = 31_296;
+    let port = 31_309;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_sources_it_changes"))
         .await
         .with_cost_tables()

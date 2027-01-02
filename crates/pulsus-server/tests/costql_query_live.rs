@@ -1993,7 +1993,7 @@ async fn one_state_of_the_bills() {
 #[tokio::test(flavor = "multi_thread")]
 async fn months_that_are_gone() {
     skip_unless_live!();
-    let port: u16 = 31_291;
+    let port: u16 = 31_304;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_gone_it")).await;
     let database = database.with_cost_tables_of(2).await;
     let client = client(&database).await;
@@ -2063,7 +2063,7 @@ async fn months_that_are_gone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_load() {
     skip_unless_live!();
-    let port: u16 = 31_292;
+    let port: u16 = 31_305;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_load_it")).await;
     let database = database.with_cost_tables().await;
     let client = client(&database).await;
