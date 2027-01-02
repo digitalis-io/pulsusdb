@@ -3,6 +3,7 @@
 //! is answered by that language's `answer`.
 
 use futures::future::BoxFuture;
+use pulsus_carbonql::query::render::CarbonTables;
 use pulsus_costql::query::BillTables;
 use pulsus_language::answer::Answer;
 use pulsus_language::form::Asked;
@@ -10,7 +11,7 @@ use pulsus_promql::QueryPlan;
 
 use crate::logql::error::ReadError;
 pub use crate::metrics::language::Reading;
-use crate::metrics::language::answer_cost;
+use crate::metrics::language::{answer_carbon, answer_cost};
 
 /// Answers a question, or says why it is refused.
 pub type AnswerIt =
@@ -28,17 +29,26 @@ pub struct Language {
     pub answer: AnswerIt,
 }
 
-pub static LANGUAGES: &[Language] = &[Language {
-    prefix: pulsus_costql::query::registry::COST.prefix,
-    parameters: "cost_",
-    member: "cost",
-    answer: |reading, asked| Box::pin(answer_cost(reading, asked)),
-}];
+pub static LANGUAGES: &[Language] = &[
+    Language {
+        prefix: pulsus_costql::query::registry::COST.prefix,
+        parameters: "cost_",
+        member: "cost",
+        answer: |reading, asked| Box::pin(answer_cost(reading, asked)),
+    },
+    Language {
+        prefix: pulsus_carbonql::query::registry::CARBON.prefix,
+        parameters: "carbon_",
+        member: "carbon",
+        answer: |reading, asked| Box::pin(answer_carbon(reading, asked)),
+    },
+];
 
 /// Where each language's tables are; `None` answers that there are none.
 #[derive(Debug, Clone, Default)]
 pub struct LanguageTables {
     pub cost: Option<BillTables>,
+    pub carbon: Option<CarbonTables>,
 }
 
 /// What a request has for a language, beside its query and its times.

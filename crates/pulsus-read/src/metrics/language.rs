@@ -3,6 +3,9 @@
 
 use std::sync::{Mutex, PoisonError};
 
+use pulsus_carbonql::query::figures::{self, FigureRow};
+use pulsus_carbonql::query::question::{Filters, SourceRow};
+use pulsus_carbonql::query::render::Asking;
 use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
 use pulsus_costql::errors::not_built;
@@ -11,8 +14,8 @@ use pulsus_language::error::LanguageError;
 use pulsus_language::form::Asked;
 use pulsus_language::statement::Statement;
 use pulsus_model::Tenant;
-use pulsus_promql::Annotations;
 use pulsus_promql::parser::Expr;
+use pulsus_promql::{Annotations, PromqlError};
 
 use super::compiled::Planned;
 use super::exec::{
@@ -20,6 +23,7 @@ use super::exec::{
 };
 use super::explain::Trace;
 use super::promql_recent::Kind;
+use super::re2_authority::first_invalid_regex_detail;
 use crate::languages::{Language, LanguageTables};
 use crate::logql::error::ReadError;
 use crate::logql::{ExactAnswer, QueryResult};
@@ -159,6 +163,62 @@ pub(crate) async fn answer_cost(
             .await?;
     }
     Ok(compiled.answer(asked.most_series))
+}
+
+/// What was emitted: who has delivered what, and then the figures of the
+/// deliveries that count, unless there are none.
+pub(crate) async fn answer_carbon(
+    reading: &Reading<'_>,
+    asked: &Asked<'_>,
+) -> Result<Answer, ReadError> {
+    let form = pulsus_carbonql::query::read(asked)?;
+    let matchers = &form.selector.matchers;
+    let invalid = |detail| ReadError::Promql(PromqlError::InvalidRegexMatcher { detail });
+    if let Some(detail) = first_invalid_regex_detail(&[matchers]) {
+        return Err(invalid(detail));
+    }
+    let filters = Filters::new(matchers).map_err(|refused| invalid(refused.to_string()))?;
+    let tables = reading
+        .tables()
+        .carbon
+        .as_ref()
+        .ok_or_else(figures::not_built)?;
+    let asking = Asking {
+        tenant: asked.tenant,
+        tables,
+    };
+    let question = match pulsus_carbonql::query::Asked::new(asked, &form, filters, asking) {
+        Ok(question) => question,
+        Err(answer) => return Ok(answer),
+    };
+    let sent = |stage, statement| Sent {
+        stage,
+        statement,
+        most_rows_read: None,
+        refusal: &figures::refusal,
+    };
+    let mut sources: Vec<SourceRow> = Vec::new();
+    let deliveries = question.deliveries_found();
+    reading
+        .each(sent("carbon_deliveries", &deliveries), |row| {
+            sources.push(row);
+            Ok(0)
+        })
+        .await?;
+    let compiled = question.compiled(&sources)?;
+    let Some(kilograms) = compiled.kilograms() else {
+        return Ok(compiled.answer(None, asked.most_series)?);
+    };
+    let mut rows: Vec<FigureRow> = Vec::new();
+    reading
+        .each(sent("carbon", &kilograms), |row: FigureRow| {
+            // Each series is one point.
+            let points = u64::from(row.whole == 0);
+            rows.push(row);
+            Ok(points)
+        })
+        .await?;
+    Ok(compiled.answer(Some(rows), asked.most_series)?)
 }
 
 impl MetricsEngine {

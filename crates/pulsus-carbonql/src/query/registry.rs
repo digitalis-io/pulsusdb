@@ -2,7 +2,7 @@
 //! code compares a name or a label with a text.
 
 use pulsus_language::error::Code;
-use pulsus_language::registry::{self, Registry};
+use pulsus_language::registry::{self, Registry, Shown, Use, label};
 
 /// A label, and what a statement reads it from.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,7 +36,15 @@ pub static CARBON: Registry<(), Value> = Registry {
     prefix: "carbonql:",
     noun: "carbon name",
     unknown: Code::UnknownCarbonName,
-    names: &[name("carbonql:emissions", Some(()))],
+    names: &[
+        name("carbonql:emissions", Some(())),
+        name("carbonql:restatement", None),
+        name("carbonql:coverage", None),
+        name("carbonql:method_info", None),
+        name("carbonql:spend", None),
+        name("carbonql:list_spend", None),
+        name("carbonql:consumed_quantity", None),
+    ],
 };
 
 /// The clouds report whole months, so there is one value for a range.
@@ -51,7 +59,49 @@ const fn name(name: &'static str, here: Option<()>) -> Name {
     }
 }
 
-static LABELS: &[Label] = &[];
+const IN_NO_FILTER: Use = Use::Never(Code::InvalidContext, "cannot stand in a filter");
+const OF_DIFFERENT_KINDS: Use =
+    Use::Never(Code::UnitMismatch, "would add figures of different kinds");
+
+const fn later(name: &'static str) -> Label {
+    Label {
+        filter: Use::Later,
+        by: Use::Later,
+        without: Use::Later,
+        ..label(name, None, Shown::Named)
+    }
+}
+
+static LABELS: &[Label] = &[
+    label(PROVIDER.label, Some(&PROVIDER), Shown::Default),
+    label(
+        BILLING_ACCOUNT.label,
+        Some(&BILLING_ACCOUNT),
+        Shown::Default,
+    ),
+    Label {
+        filter: IN_NO_FILTER,
+        ..label(USAGE_MONTH.label, Some(&USAGE_MONTH), Shown::Named)
+    },
+    Label {
+        without: Use::Never(Code::UnitMismatch, "would add figures on different bases"),
+        ..label(BASIS, None, Shown::Always)
+    },
+    Label {
+        without: OF_DIFFERENT_KINDS,
+        ..label(KIND, None, Shown::Always)
+    },
+    Label {
+        filter: IN_NO_FILTER,
+        without: OF_DIFFERENT_KINDS,
+        ..label(MONTHS, None, Shown::Always)
+    },
+    later("cloud_service"),
+    later("region"),
+    later("sub_account"),
+    later("scope"),
+    later("team"),
+];
 
 pub const BASIS: &str = "basis";
 pub const KIND: &str = "kind";
@@ -62,8 +112,6 @@ pub const REPORTED_GROSS: &str = "reported_gross";
 
 #[cfg(test)]
 mod tests {
-    use pulsus_language::registry::{Shown, Use};
-
     use super::*;
 
     /// T1.

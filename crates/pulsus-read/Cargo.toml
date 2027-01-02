@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 pulsus-meter = { path = "../pulsus-meter" }
 pulsus-logql = { path = "../pulsus-logql" }
+# Emissions asked through PromQL.
+pulsus-carbonql = { path = "../pulsus-carbonql" }
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }
 # A cost name asked through PromQL: its statement and its answer.

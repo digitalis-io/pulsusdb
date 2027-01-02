@@ -117,8 +117,16 @@ impl Compiled<'_> {
         rows: Option<Vec<FigureRow>>,
         limit: Option<usize>,
     ) -> Result<Answer, LanguageError> {
-        let _ = (rows, limit);
-        Ok(without_value(NoValue::NothingMatches))
+        let most_series = self.asked.asking.tables.most_series;
+        let checked = |rows| Figures::checked(rows, &self.chosen, most_series);
+        let figures = rows.map(checked).transpose()?.unwrap_or_default();
+        let series = figures.series(&self.asked.columns, self.asked.at_ms);
+        let said = Said::of(&self.question, &figures, &self.asked.columns);
+        let mut answer = said.beside(series);
+        let most = limit.unwrap_or(usize::MAX);
+        answer.cut = answer.series.len() > most;
+        answer.series.truncate(most);
+        Ok(answer)
     }
 }
 

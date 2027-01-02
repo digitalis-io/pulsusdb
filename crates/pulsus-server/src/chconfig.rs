@@ -9,12 +9,15 @@
 
 use std::sync::Arc;
 
+use pulsus_carbonql::kind::CarbonQl;
+use pulsus_carbonql::query::render::CarbonTables;
 use pulsus_clickhouse::{
     ChClient, ChConnConfig, ChEndpoint, ChError, ChPool, ChProto, ConsistencyConfig, ReadSpread,
 };
 use pulsus_config::Config;
 use pulsus_costql::part::encode::LINE_TABLE;
 use pulsus_costql::query::BillTables;
+use pulsus_delivery::kind::DataKind;
 use pulsus_read::languages::LanguageTables;
 use pulsus_read::{EngineConfig, LabelCache, LabelCacheConfig, MetricsConfig, TraceReadConfig};
 use pulsus_schema::{NameCatalogue, SchemaError};
@@ -434,22 +437,38 @@ pub(crate) fn metrics_config_from(config: &Config) -> MetricsConfig {
 pub(crate) fn language_tables_from(config: &Config) -> LanguageTables {
     LanguageTables {
         cost: Some(bill_tables_from(config)),
+        carbon: Some(carbon_tables_from(config)),
     }
 }
 
 /// Where the bills are that a cost query reads, and how much it may take.
 fn bill_tables_from(config: &Config) -> BillTables {
+    BillTables {
+        database: config.clickhouse.database.clone(),
+        cluster: config.cluster.clone(),
+        lines: of_all_shards(config, LINE_TABLE),
+        most_series: config.reader.cost_max_series,
+        most_rows_read: config.reader.cost_max_rows_read,
+    }
+}
+
+/// Where the emissions are, and how much is answered.
+fn carbon_tables_from(config: &Config) -> CarbonTables {
+    CarbonTables {
+        database: config.clickhouse.database.clone(),
+        cluster: config.cluster.clone(),
+        rows: of_all_shards(config, CarbonQl::ROWS_TABLE),
+        most_series: config.reader.carbon_max_series,
+    }
+}
+
+/// The name under which every shard's rows of `table` are read.
+fn of_all_shards(config: &Config, table: &str) -> String {
     let dist = match config.cluster {
         Some(_) => config.dist_suffix.as_str(),
         None => "",
     };
-    BillTables {
-        database: config.clickhouse.database.clone(),
-        cluster: config.cluster.clone(),
-        lines: format!("{LINE_TABLE}{dist}"),
-        most_series: config.reader.cost_max_series,
-        most_rows_read: config.reader.cost_max_rows_read,
-    }
+    format!("{table}{dist}")
 }
 
 /// Maps `Config` to [`pulsus_read::TraceReadConfig`] (issues #55/#57):

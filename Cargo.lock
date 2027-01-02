@@ -2290,6 +2290,7 @@ dependencies = [
  "opentelemetry-proto",
  "proc-macro2",
  "prost",
+ "pulsus-carbonql",
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-costql",
