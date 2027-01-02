@@ -63,7 +63,7 @@ Fixes proposed elsewhere that this design deliberately **rejects**, and why:
 - **`minmax` skip indexes on unclustered string columns** — near-zero granule skipping unless data is physically clustered by that column; where we need that clustering we buy it explicitly (ordering key or projection).
 - **`ReplacingMergeTree` for sample data** — merge-time dedup forces `FINAL` or wrong results. Sample tables are plain `MergeTree`; only metadata tables use `ReplacingMergeTree`, and their read shapes (`LIMIT 1 BY`, `GROUP BY`) are duplicate-tolerant by construction.
 
-Conventions used below: `<db>` defaults to `pulsus`; in clustered mode every table but the rollup stages (`metric_samples_60s_stage`, `metric_samples_720s_stage`) becomes `Replicated*`, and every per-shard table but `metric_label_values`, `service_edges` and the rollup stages also gets a `_dist` Distributed wrapper — those and the cluster-wide tables get none (§7 lists all twenty at the default levels, CostQL's seven included); a `TTL` clause shows the token of the setting it renders: `{{retention_days}}` is `PULSUS_RETENTION_DAYS`, which has no default; `{{metrics_catalogue_retention_days}}`, on the five metric catalogue tables, the largest of that and every rollup level's retention; `{{level_retention_days}}`, a rollup level's `PULSUS_ROLLUP_RETENTION_DAYS` item, or `PULSUS_RETENTION_DAYS` when that is unset; and `{{metrics_landing_retention_hours}}`, `{{log_landing_retention_hours}}`, `{{trace_landing_retention_hours}}` and `{{profile_landing_retention_hours}}`, the four landing tables' hours ([configuration.md §7](configuration.md)). Label keys follow the canonical label model ([architecture.md §2.3](architecture.md)): log label keys are normalized at ingest (`service.name` → `service_name`, before fingerprinting); trace attribute keys are stored verbatim; **OTLP metric names and label keys follow Prometheus v3.13.0's OTLP receiver instead** (issue #461) — the metric name gains its unit and type suffixes, attribute keys are sanitized with the reference's `key`/`key_` prefix rule and collisions merge with `;`, resource attributes become `job`/`instance` plus a `target_info` series rather than per-series labels, and the strategy is selectable with `PULSUS_OTLP_TRANSLATION_STRATEGY` ([configuration.md §5](configuration.md)); remote-write names and labels arrive already translated and are stored verbatim; the promoted physical column is named `service` on the logs, traces, and profiles tables (metrics deliberately have none — reads there are `metric_name` + `fingerprint` driven). **Every DDL block in this document mirrors `schema/schema.sql`, which is applied to a fresh ClickHouse in CI** (`crates/pulsus-schema/tests/live_schema.rs`) — an unapplyable table definition is a build failure, not a docs bug. **The generated-SQL examples below are a different matter and no suite executes one**: several carry `{placeholders}` and could not run as written. Each is instead bound to the code that renders it where one exists — §2.3's grouped instant read is asserted byte for byte against its builder by `the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders`, and §4.2's shapes by the TraceQL SQL suites' doc-consistency tests. Latency figures in §9 are targets to validate, not guarantees.
+Conventions used below: `<db>` defaults to `pulsus`; in clustered mode every table but the rollup stages (`metric_samples_60s_stage`, `metric_samples_720s_stage`) becomes `Replicated*`, and every per-shard table but `metric_label_values`, `service_edges` and the rollup stages also gets a `_dist` Distributed wrapper — those and the cluster-wide tables get none (§7 lists all twenty-seven at the default levels, CostQL's seven and CarbonQL's seven included); a `TTL` clause shows the token of the setting it renders: `{{retention_days}}` is `PULSUS_RETENTION_DAYS`, which has no default; `{{metrics_catalogue_retention_days}}`, on the five metric catalogue tables, the largest of that and every rollup level's retention; `{{level_retention_days}}`, a rollup level's `PULSUS_ROLLUP_RETENTION_DAYS` item, or `PULSUS_RETENTION_DAYS` when that is unset; and `{{metrics_landing_retention_hours}}`, `{{log_landing_retention_hours}}`, `{{trace_landing_retention_hours}}` and `{{profile_landing_retention_hours}}`, the four landing tables' hours ([configuration.md §7](configuration.md)). Label keys follow the canonical label model ([architecture.md §2.3](architecture.md)): log label keys are normalized at ingest (`service.name` → `service_name`, before fingerprinting); trace attribute keys are stored verbatim; **OTLP metric names and label keys follow Prometheus v3.13.0's OTLP receiver instead** (issue #461) — the metric name gains its unit and type suffixes, attribute keys are sanitized with the reference's `key`/`key_` prefix rule and collisions merge with `;`, resource attributes become `job`/`instance` plus a `target_info` series rather than per-series labels, and the strategy is selectable with `PULSUS_OTLP_TRANSLATION_STRATEGY` ([configuration.md §5](configuration.md)); remote-write names and labels arrive already translated and are stored verbatim; the promoted physical column is named `service` on the logs, traces, and profiles tables (metrics deliberately have none — reads there are `metric_name` + `fingerprint` driven). **Every DDL block in this document mirrors `schema/schema.sql`, which is applied to a fresh ClickHouse in CI** (`crates/pulsus-schema/tests/live_schema.rs`) — an unapplyable table definition is a build failure, not a docs bug. **The generated-SQL examples below are a different matter and no suite executes one**: several carry `{placeholders}` and could not run as written. Each is instead bound to the code that renders it where one exists — §2.3's grouped instant read is asserted byte for byte against its builder by `the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders`, and §4.2's shapes by the TraceQL SQL suites' doc-consistency tests. Latency figures in §9 are targets to validate, not guarantees.
 
 ---
 
@@ -1163,7 +1163,7 @@ PULSUS_CLUSTER=prod schema/schema.sh  # clustered
 schema/schema.sh --print              # render the statements, send nothing
 ```
 
-The script reads the same environment variables the binary does ([configuration.md §3](configuration.md)), gates on the server version, **drops the configured database**, creates it, and sends one statement per request — the HTTP interface refuses a multi-statement body. 74 statements single-node, 100 clustered, at the default levels, after the drop; two more with CostQL's settings (§10).
+The script reads the same environment variables the binary does ([configuration.md §3](configuration.md)), gates on the server version, **drops the configured database**, creates it, and sends one statement per request — the HTTP interface refuses a multi-statement body. 74 statements single-node, 100 clustered, at the default levels, after the drop. CostQL's settings (§10) add eight, nine clustered, and CarbonQL's (§11) as many.
 
 **There are no migrations.** No numbered list, no bookkeeping table, no checksum drift guard. A schema change is an edit to `schema.sql` and another run of the script; the cost is the data in the database, and the development workflow is to drop and recreate. Nothing is upgraded in place, including retention: `PULSUS_RETENTION_DAYS`, `PULSUS_ROLLUP_RETENTION_DAYS` and the four landing hours are each declared in the `CREATE` of the tables whose TTL they set ([configuration.md §7](configuration.md)), so changing one is a rebuild.
 
@@ -1177,7 +1177,7 @@ The script reads the same environment variables the binary does ([configuration.
 
 ## 7. Distributed layout
 
-Enabled by `PULSUS_CLUSTER`. Every table but the rollup stages becomes `ReplicatedMergeTree`-family, and every **per-shard** table but `metric_label_values`, `service_edges` and the rollup stages gets a Distributed wrapper. Thirteen tables get none at the default levels, and with CostQL's seven twenty. The four landing tables have a wrapper each, and on a cluster are written through it (issue #494). `metric_label_values` is per-shard and gets none because every statement names it locally, inside a read dispatched with `distributed_product_mode = 'local'`, beside the same shard's label index rows (issue #635). `service_edges` is per-shard and has none because the service graph reads it only through `cluster(…, view(…))`, one per-shard statement that also pairs that shard's spans (issue #599). The rollup stages, `metric_samples_60s_stage` and `metric_samples_720s_stage` at the default levels, have none because only their shard's builder reads them. The others are the cluster-wide ones, one replica set each spanning every shard (`/clickhouse/tables/all/<db>.<table>`), read from the local replica without fan-out, so a wrapper would put a row on one shard and leave every other shard's read missing it permanently: `metric_metadata`, `resources`, `tag_names`, `tag_values`, `tag_bucket_values`, `service_bucket_resources`, `profile_stacks`, `profile_locations`, `profile_settings`, and CostQL's `cost_sources`, `cost_manifests`, `cost_imports`, `cost_import_steps`, `cost_import_parts`, `cost_import_digests` and `cost_publications`, which are read from every server at once (§10) — the last row of the table below is theirs. **Sharding keys are chosen so that reads join and aggregate shard-locally** (finding #2):
+Enabled by `PULSUS_CLUSTER`. Every table but the rollup stages becomes `ReplicatedMergeTree`-family, and every **per-shard** table but `metric_label_values`, `service_edges` and the rollup stages gets a Distributed wrapper. Thirteen tables get none at the default levels, and with CostQL's seven and CarbonQL's seven twenty-seven. The four landing tables have a wrapper each, and on a cluster are written through it (issue #494). `metric_label_values` is per-shard and gets none because every statement names it locally, inside a read dispatched with `distributed_product_mode = 'local'`, beside the same shard's label index rows (issue #635). `service_edges` is per-shard and has none because the service graph reads it only through `cluster(…, view(…))`, one per-shard statement that also pairs that shard's spans (issue #599). The rollup stages, `metric_samples_60s_stage` and `metric_samples_720s_stage` at the default levels, have none because only their shard's builder reads them. The others are the cluster-wide ones, one replica set each spanning every shard (`/clickhouse/tables/all/<db>.<table>`), read from the local replica without fan-out, so a wrapper would put a row on one shard and leave every other shard's read missing it permanently: `metric_metadata`, `resources`, `tag_names`, `tag_values`, `tag_bucket_values`, `service_bucket_resources`, `profile_stacks`, `profile_locations`, `profile_settings`, CostQL's `cost_sources`, `cost_manifests`, `cost_imports`, `cost_import_steps`, `cost_import_parts`, `cost_import_digests` and `cost_publications`, and CarbonQL's `carbon_sources`, `carbon_manifests`, `carbon_imports`, `carbon_import_steps`, `carbon_import_parts`, `carbon_import_digests` and `carbon_publications`, which are read from every server at once (§10, §11) — the last row of the table below is theirs. **Sharding keys are chosen so that reads join and aggregate shard-locally** (finding #2):
 
 | Table | Sharding key | Why |
 |-------|--------------|-----|
@@ -1188,6 +1188,7 @@ Enabled by `PULSUS_CLUSTER`. Every table but the rollup stages becomes `Replicat
 | `profile_samples`, `profile_entries`, `profile_series` | `cityHash64(fingerprint)` | reads only. On a cluster a batch reaches `profile_landing` through its wrapper, keyed `cityHash64(received_ms)`, so it is one block on one shard, and the views write that shard's tables: a series' entries and samples sit beside the series rows of the same block |
 | `profile_adhoc` | `cityHash64(upload_id)` | reads only. An upload is one block of one `received_ms`, written through `profile_landing`'s wrapper, so it sits on one shard |
 | `focus_rows_CostAndUsage` | `cityHash64(batch_id, intDiv(row_ordinal, 65536))` | a bill's lines (§10). An insert holds lines of one value of the key alone, so it is one block on one shard |
+| `carbon_rows` | `cityHash64(tenant_id, row_id)` | the rows of emissions (§11). A part reaches every shard; a question adds them up on all of them |
 | `rules`, catalogs, bookkeeping | (replicated to all shards via a shard-less replication path — one cluster-wide replica set, no Distributed writes) | tiny, read-everywhere; **prerequisite: `{replica}` macros must be unique across the whole cluster**, not merely within a shard |
 
 Fan-out analysis for the canonical operations:
@@ -1607,3 +1608,101 @@ SETTINGS deduplicate_insert = 'disable' VALUES ('t1', 12, now64(3), 1)
    ```
 
 2. Then, always, have the sender deliver the newest bill it has for that scope again, as any new delivery: a new delivery ID, today's manifest, and as sequence what its source asks for. That publication sees all the others, so it counts alone, for every month that any of them had.
+
+---
+
+## 11. Emissions (CarbonQL)
+
+Built only when `PULSUS_CARBON_RETENTION_MONTHS` and `PULSUS_CARBON_REVISION_RETENTION_DAYS` are both set ([configuration.md §7](configuration.md)). Two tables hold the figures, `carbon_publications` and `carbon_rows`. The other six, `carbon_sources`, `carbon_manifests`, `carbon_imports`, `carbon_import_steps`, `carbon_import_parts` and `carbon_import_digests`, are those of §10 under their own names, and what §10 says of claims, tokens and steps holds for them, with these differences:
+
+- `carbon_imports.registered` has the provider of the manifest and then the fields of its `row_key`, such as `['gcp', 'sub_account_id', 'sub_account_number', 'cloud_service', 'place']`.
+- `carbon_import_parts.summary` is the key of the part's first and of its last row, `Tuple(first_key Array(Nullable(String)), last_key Array(Nullable(String)))`. Both are empty for a part with a fault.
+- Step 1 is `expired` for an import that waited 24 hours. From step 3 on, `other_source` can stand: the account of the delivery is another source's.
+
+**Example.** Google account `GB-1` is delivered for November 2026: three rows, 240 kg on the location basis and 92 kg on the market basis ([api.md §12](api.md)). One row of `carbon_publications` says that the month is this delivery, and names its batch; the three rows of `carbon_rows` stand under that batch. On 20 December the month is sent again. The first rows stay, and a second publication names other batches: a question reads those alone.
+
+```sql
+CREATE TABLE IF NOT EXISTS <db>.carbon_publications
+(
+    tenant_id LowCardinality(String),
+    epoch UInt64,
+    source_id String,
+    scope Array(String),
+    scope_key UInt128,
+    sequence Array(UInt64),
+    mapping_version UInt64,
+    identity String,
+    attempt UInt32,
+    batches Array(UUID),
+    row_count UInt64,
+    provider LowCardinality(String),
+    billing_account_id String,
+    usage_month Date,
+    bases Array(LowCardinality(String)),
+    method_version String,
+    cloud_time DateTime64(3, 'UTC'),
+    arrived_at DateTime64(3, 'UTC'),
+    published_at DateTime64(3, 'UTC'),
+    claim_id UInt128,
+    INDEX by_scope scope_key TYPE bloom_filter GRANULARITY 1,
+    INDEX by_month usage_month TYPE minmax GRANULARITY 1
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, epoch)
+SETTINGS
+non_replicated_deduplication_window = 1000000,
+    old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192;
+
+CREATE TABLE IF NOT EXISTS <db>.carbon_rows
+(
+    tenant_id LowCardinality(String),
+    usage_month Date,
+    batch_id UUID,
+    row_id FixedString(16),
+    provider LowCardinality(String),
+    billing_account_id LowCardinality(String),
+    sub_account_id LowCardinality(Nullable(String)),
+    sub_account_number LowCardinality(Nullable(String)),
+    sub_account_name LowCardinality(Nullable(String)),
+    cloud_service_id LowCardinality(Nullable(String)),
+    cloud_service LowCardinality(Nullable(String)),
+    place_level LowCardinality(String),
+    place LowCardinality(Nullable(String)),
+    region LowCardinality(Nullable(String)),
+    zone LowCardinality(Nullable(String)),
+    country LowCardinality(Nullable(String)),
+    resource_id Nullable(String) CODEC(ZSTD(3)),
+    resource_group LowCardinality(Nullable(String)),
+    resource_type LowCardinality(Nullable(String)),
+    period_start Date,
+    period_end Date,
+    method_name LowCardinality(Nullable(String)),
+    method_version LowCardinality(Nullable(String)),
+    calculation LowCardinality(Nullable(String)),
+    gas LowCardinality(String),
+    gwp_set LowCardinality(Nullable(String)),
+    gwp_years Nullable(UInt16),
+    market_from LowCardinality(Nullable(String)),
+    `amounts.measure` Array(LowCardinality(String)),
+    `amounts.scope` Array(LowCardinality(String)),
+    `amounts.basis` Array(LowCardinality(String)),
+    `amounts.kg` Array(Decimal(38, 12)),
+    `amounts.total_on` Array(Array(LowCardinality(String))),
+    total_differences Map(LowCardinality(String), Decimal(38, 12)),
+    amounts_sent String CODEC(ZSTD(5)),
+    delivered String CODEC(ZSTD(5))
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(usage_month)
+ORDER BY (tenant_id, usage_month, batch_id, row_id)
+SETTINGS index_granularity = 8192;
+```
+
+On a cluster `carbon_publications` is one replica set over every server, as `cost_publications` is, and `carbon_rows` is a table of each shard with a Distributed wrapper (§7).
+
+- For an account (`provider`, `billing_account_id`) and a `usage_month`, the publication with the highest `epoch` is the one that counts, and its `batches` name the only rows to read. `row_count` is how many they are: a read that finds fewer met a server that lacks some. A month without rows has no batch, and is 0 kg on each of its `bases`.
+- `scope_key` is the first 16 bytes of the SHA-256 of the RFC 8785 array `[provider, billing_account_id]`, as a number. `sequence` is the method version as three numbers, `cloud_time` in Unix milliseconds, and the mapping version.
+- `row_id` is the first 16 bytes of the SHA-256 of the RFC 8785 array of provider, account, month and the values of the row's key, `null` where one is not given. A row of the same key has the same one in every delivery.
+- `amounts` are kilograms. `amounts.total_on` names the bases whose total over all scopes the amount is part of, so adding `amounts.kg` over it gives the total on each basis. The cloud's own total is never an amount: where it gives no scopes, or not all, the rest of it is one amount of the scope `not_split`. Where all three scopes add up to another number than the cloud's total, `total_differences` has the difference by basis.
+- `amounts_sent` and `delivered` are the fields of the line as the sender wrote them.
+- No published row is removed yet: the two settings are stated in the comment of `carbon_sources` and do nothing else.

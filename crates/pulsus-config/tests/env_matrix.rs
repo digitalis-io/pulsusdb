@@ -378,14 +378,14 @@ const ROWS: &[Row] = &[
         check: |c| c.writer.profile_max_body_bytes == ByteSize(1024 * 1024),
     },
     Row {
-        var: "PULSUS_COST_TENANT_PARTS",
+        var: "PULSUS_DELIVERY_TENANT_PARTS",
         value: "2",
-        check: |config| config.writer.cost_tenant_parts == 2,
+        check: |config| config.writer.delivery_tenant_parts == 2,
     },
     Row {
-        var: "PULSUS_COST_SPOOL_BYTES",
+        var: "PULSUS_DELIVERY_SPOOL_BYTES",
         value: "10GiB",
-        check: |config| config.writer.cost_spool_bytes == ByteSize(10 << 30),
+        check: |config| config.writer.delivery_spool_bytes == ByteSize(10 << 30),
     },
     Row {
         var: "PULSUS_LANDING_BATCH_MS",
@@ -737,7 +737,8 @@ fn rows_of(tables: &str) -> Vec<DocRow> {
 /// `PULSUS_ROLLUP_LEVELS`, and its follow-up `PULSUS_ROLLUP_RANGES` and
 /// `PULSUS_ROLLUP_COUNTER_BUCKETS`. Issue #743 part A added the four tiering
 /// variables. Issue #743 part B added the two level lists, and issue #813
-/// the profiles' landing hours and move age. Issue #1043 added CostQL's two.
+/// the profiles' landing hours and move age. Issue #1043 added CostQL's two,
+/// and issue #1146 CarbonQL's two.
 #[test]
 fn section_7_names_the_script_s_retention_variables_and_the_binary_reads_none() {
     let mut got: Vec<String> = rows_of(&sections().1)
@@ -749,6 +750,8 @@ fn section_7_names_the_script_s_retention_variables_and_the_binary_reads_none() 
     assert_eq!(
         got,
         [
+            "PULSUS_CARBON_RETENTION_MONTHS",
+            "PULSUS_CARBON_REVISION_RETENTION_DAYS",
             "PULSUS_COLD_VOLUME",
             "PULSUS_COST_RETENTION_MONTHS",
             "PULSUS_COST_REVISION_RETENTION_DAYS",
@@ -1137,26 +1140,26 @@ fn the_profile_body_cap_defaults_to_256_mib_and_zero_turns_it_off() {
 /// T22 (issue #1043): one tenant alone always leaves a reader, and room for
 /// the largest part, to another.
 #[test]
-fn the_room_for_parts_of_bills_is_checked_at_start_up() {
+fn the_room_for_parts_is_checked_at_start_up() {
     let _guard = support::lock_env();
     for (parts, bytes, refused) in [
         (None, None, None),
         (Some("3"), Some("8GiB"), None),
         (Some("2"), Some("6GiB"), None),
         (Some("1"), Some("4GiB"), None),
-        (Some("0"), None, Some("writer.cost_tenant_parts")),
-        (Some("4"), None, Some("writer.cost_tenant_parts")),
+        (Some("0"), None, Some("writer.delivery_tenant_parts")),
+        (Some("4"), None, Some("writer.delivery_tenant_parts")),
         (
             Some("3"),
             Some("8589934591"),
-            Some("writer.cost_spool_bytes"),
+            Some("writer.delivery_spool_bytes"),
         ),
-        (None, Some("6GiB"), Some("writer.cost_spool_bytes")),
+        (None, Some("6GiB"), Some("writer.delivery_spool_bytes")),
     ] {
         support::clear_all();
         for (name, value) in [
-            ("PULSUS_COST_TENANT_PARTS", parts),
-            ("PULSUS_COST_SPOOL_BYTES", bytes),
+            ("PULSUS_DELIVERY_TENANT_PARTS", parts),
+            ("PULSUS_DELIVERY_SPOOL_BYTES", bytes),
         ] {
             if let Some(value) = value {
                 support::set(name, value);
@@ -1174,9 +1177,13 @@ fn the_room_for_parts_of_bills_is_checked_at_start_up() {
         }
     }
     support::clear_all();
+    // The names from before emissions were delivered too are not read.
+    support::set("PULSUS_COST_TENANT_PARTS", "1");
+    support::set("PULSUS_COST_SPOOL_BYTES", "4GiB");
     let defaults = pulsus_config::parse(None, None).expect("the defaults are accepted");
-    assert_eq!(defaults.writer.cost_tenant_parts, 3);
-    assert_eq!(defaults.writer.cost_spool_bytes, ByteSize(8 << 30));
+    support::clear_all();
+    assert_eq!(defaults.writer.delivery_tenant_parts, 3);
+    assert_eq!(defaults.writer.delivery_spool_bytes, ByteSize(8 << 30));
 }
 
 /// T17 (issue #1044).

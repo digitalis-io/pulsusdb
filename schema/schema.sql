@@ -1487,19 +1487,20 @@ GROUP BY org_id, bucket, service, resource_id;
 --@level --@cluster          skip_unavailable_shards = 0,
 --@level          max_insert_threads = 1, max_insert_block_size = 100000000, min_insert_block_size_rows = 100000000, min_insert_block_size_bytes = 10000000000;
 
--- COSTQL (issue #1043). A line prefixed `--@cost ` belongs to CostQL's
--- tables: kept, the marker and the one space after it removed, when
--- PULSUS_COST_RETENTION_MONTHS and PULSUS_COST_REVISION_RETENTION_DAYS are
--- set, and dropped when neither is. What remains of the line may carry
--- `--@single` or `--@cluster`, but the last line of a statement does not:
--- its semicolon has to reach both forms.
+-- COSTQL AND CARBONQL (issues #1043, #1146). A line prefixed `--@cost `
+-- belongs to CostQL's tables: kept, the marker and the one space after it
+-- removed, when PULSUS_COST_RETENTION_MONTHS and
+-- PULSUS_COST_REVISION_RETENTION_DAYS are set, and dropped when neither is.
+-- `--@carbon ` is the same for CarbonQL's tables, with
+-- PULSUS_CARBON_RETENTION_MONTHS and PULSUS_CARBON_REVISION_RETENTION_DAYS.
+-- What remains of the line may carry `--@single` or `--@cluster`, but the
+-- last line of a statement does not: its semicolon has to reach both forms.
 --
 -- DELIVERIES (issue #1146). The seven tables by which a source delivers are
 -- the same in every language that has deliveries, and stand here once. A run
--- of lines prefixed `--@each ` comes out once for each language, `cost` alone
--- so far: under the language's own marker, `{{language}}` replaced by its
--- name. A line prefixed `--@each-cost ` is in the tables of that language
--- only.
+-- of lines prefixed `--@each ` comes out once for each language: under the
+-- language's own marker, `{{language}}` replaced by its name. A line prefixed
+-- `--@each-cost ` or `--@each-carbon ` is in the tables of that language only.
 --
 -- The sources. In this table and the next a row is written once and
 -- stands for good, so neither has a partition or a TTL. Their deduplication
@@ -1522,6 +1523,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@each --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 3153600000,
 --@each     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}}
 --@each-cost COMMENT 'cost_retention_months={{cost_retention_months}} cost_revision_retention_days={{cost_revision_retention_days}}';
+--@each-carbon COMMENT 'carbon_retention_months={{carbon_retention_months}} carbon_revision_retention_days={{carbon_revision_retention_days}}';
 --
 -- The manifests of each source, a row a version.
 --@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_manifests{{on_cluster}}
@@ -1547,7 +1549,8 @@ GROUP BY org_id, bucket, service, resource_id;
 -- 30 days: it is needed only by an insert whose request read "no row"
 -- before the row was there. `content` is the create's body as it was sent,
 -- `registered` what the language keeps of its source: for a bill, the
--- accounts of its registration.
+-- accounts of its registration; for emissions, the manifest's provider and
+-- then the fields of its row_key.
 --@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_imports{{on_cluster}}
 --@each (
 --@each     tenant_id LowCardinality(String),
@@ -1606,6 +1609,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@each     row_count UInt64,
 --@each     batch_id UUID,
 --@each-cost     summary Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
+--@each-carbon     summary Tuple(first_key Array(Nullable(String)), last_key Array(Nullable(String))),
 --@each     faults Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
 --@each     faults_total UInt64,
 --@each     held_at DateTime64(3, 'UTC'),
@@ -1639,7 +1643,8 @@ GROUP BY org_id, bucket, service, resource_id;
 --
 -- Each publication of a delivery: the import whose lines count for a scope
 -- from its epoch on. The dates of a bill cover those of the scope's earlier
--- bills too, so a report that looks for one of them finds the newest.
+-- bills too, so a report that looks for one of them finds the newest. Of
+-- emissions, the newest for an account and a month counts.
 --@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_publications{{on_cluster}}
 --@each (
 --@each     tenant_id LowCardinality(String),
@@ -1663,12 +1668,19 @@ GROUP BY org_id, bucket, service, resource_id;
 --@each-cost     day_ended DateTime('UTC'),
 --@each-cost     known_until DateTime('UTC'),
 --@each-cost     caught_up UInt8,
+--@each-carbon     provider LowCardinality(String),
+--@each-carbon     billing_account_id String,
+--@each-carbon     usage_month Date,
+--@each-carbon     bases Array(LowCardinality(String)),
+--@each-carbon     method_version String,
+--@each-carbon     cloud_time DateTime64(3, 'UTC'),
 --@each     arrived_at DateTime64(3, 'UTC'),
 --@each     published_at DateTime64(3, 'UTC'),
 --@each     claim_id UInt128,
 --@each     INDEX by_scope scope_key TYPE bloom_filter GRANULARITY 1,
 --@each-cost     INDEX by_charges (charged_from, charged_until) TYPE minmax GRANULARITY 1,
 --@each-cost     INDEX by_bills (billed_from, billed_until) TYPE minmax GRANULARITY 1
+--@each-carbon     INDEX by_month usage_month TYPE minmax GRANULARITY 1
 --@each )
 --@each --@single  ENGINE = MergeTree
 --@each --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.{{language}}_publications', '{replica}')
@@ -1769,3 +1781,54 @@ GROUP BY org_id, bucket, service, resource_id;
 --
 --@cost --@cluster CREATE TABLE IF NOT EXISTS {{db}}.focus_rows_CostAndUsage{{dist_suffix}}{{on_cluster}} AS {{db}}.focus_rows_CostAndUsage
 --@cost --@cluster ENGINE = Distributed('{{cluster}}', '{{db}}', 'focus_rows_CostAndUsage', cityHash64(batch_id, intDiv(row_ordinal, 65536)));
+
+-- The rows of the emissions, one a row of the cloud. `amounts` are the
+-- kilograms that count; each amount names the bases whose total it is part
+-- of. What the sender wrote is in `amounts_sent`.
+--@carbon CREATE TABLE IF NOT EXISTS {{db}}.carbon_rows{{on_cluster}}
+--@carbon (
+--@carbon     tenant_id LowCardinality(String),
+--@carbon     usage_month Date,
+--@carbon     batch_id UUID,
+--@carbon     row_id FixedString(16),
+--@carbon     provider LowCardinality(String),
+--@carbon     billing_account_id LowCardinality(String),
+--@carbon     sub_account_id LowCardinality(Nullable(String)),
+--@carbon     sub_account_number LowCardinality(Nullable(String)),
+--@carbon     sub_account_name LowCardinality(Nullable(String)),
+--@carbon     cloud_service_id LowCardinality(Nullable(String)),
+--@carbon     cloud_service LowCardinality(Nullable(String)),
+--@carbon     place_level LowCardinality(String),
+--@carbon     place LowCardinality(Nullable(String)),
+--@carbon     region LowCardinality(Nullable(String)),
+--@carbon     zone LowCardinality(Nullable(String)),
+--@carbon     country LowCardinality(Nullable(String)),
+--@carbon     resource_id Nullable(String) CODEC(ZSTD(3)),
+--@carbon     resource_group LowCardinality(Nullable(String)),
+--@carbon     resource_type LowCardinality(Nullable(String)),
+--@carbon     period_start Date,
+--@carbon     period_end Date,
+--@carbon     method_name LowCardinality(Nullable(String)),
+--@carbon     method_version LowCardinality(Nullable(String)),
+--@carbon     calculation LowCardinality(Nullable(String)),
+--@carbon     gas LowCardinality(String),
+--@carbon     gwp_set LowCardinality(Nullable(String)),
+--@carbon     gwp_years Nullable(UInt16),
+--@carbon     market_from LowCardinality(Nullable(String)),
+--@carbon     `amounts.measure` Array(LowCardinality(String)),
+--@carbon     `amounts.scope` Array(LowCardinality(String)),
+--@carbon     `amounts.basis` Array(LowCardinality(String)),
+--@carbon     `amounts.kg` Array(Decimal(38, 12)),
+--@carbon     `amounts.total_on` Array(Array(LowCardinality(String))),
+--@carbon     total_differences Map(LowCardinality(String), Decimal(38, 12)),
+--@carbon     amounts_sent String CODEC(ZSTD(5)),
+--@carbon     delivered String CODEC(ZSTD(5))
+--@carbon )
+--@carbon --@single  ENGINE = MergeTree
+--@carbon --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/{{db}}.carbon_rows', '{replica}')
+--@carbon PARTITION BY toYYYYMM(usage_month)
+--@carbon ORDER BY (tenant_id, usage_month, batch_id, row_id)
+--@carbon SETTINGS index_granularity = 8192{{storage_policy_local}};
+--
+--@carbon --@cluster CREATE TABLE IF NOT EXISTS {{db}}.carbon_rows{{dist_suffix}}{{on_cluster}} AS {{db}}.carbon_rows
+--@carbon --@cluster ENGINE = Distributed('{{cluster}}', '{{db}}', 'carbon_rows', cityHash64(tenant_id, row_id));

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, Idempotency, QuerySettings};
-use pulsus_schema::{CostRetention, RenderCtx};
+use pulsus_schema::{DeliveryRetention, RenderCtx};
 
 pub const MIB: usize = 1 << 20;
 
@@ -79,7 +79,7 @@ pub async fn build(database: &str) -> (ChClient, CatalogueTables) {
     let admin = connect("default").await;
     drop_database(&admin, database).await;
     let params = RenderCtx {
-        cost: Some(CostRetention {
+        cost: Some(DeliveryRetention {
             // The fixtures are bills of fixed months.
             months: 1200,
             revision_days: 90,

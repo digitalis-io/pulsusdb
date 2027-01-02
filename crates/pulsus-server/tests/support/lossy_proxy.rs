@@ -4,7 +4,7 @@
 //! A request has a name by which a fault finds it: an insert that claims a
 //! row has its key without the tenant, the end of its deduplication token
 //! `<tenant>/<key>`; any other insert has its table's name; and a read has
-//! `read `, and the last of the cost tables it names, or one of
+//! `read `, and the last of the tables of deliveries it names, or one of
 //! [`NAMED_READS`].
 //!
 //! Each connection carries one request: the proxy asks ClickHouse to close
@@ -263,6 +263,9 @@ const NAMED_READS: [(&str, &str); 3] = [
     ("lines_held", " AS charge_start"),
 ];
 
+/// What the names of the tables of deliveries begin with.
+const FAMILIES: [&str; 2] = ["cost_", "carbon_"];
+
 /// The name by which a fault finds the request: see the module's text.
 fn name_of(request: &Request) -> Option<String> {
     let mut line = request.line.replace('+', " ");
@@ -285,9 +288,11 @@ fn name_of(request: &Request) -> Option<String> {
     if let Some((name, _)) = NAMED_READS.iter().find(named) {
         return Some(format!("read {name}"));
     }
-    let (_, table) = statement.rsplit_once(".cost_")?;
-    let table = table.split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_');
-    Some(format!("read cost_{}", table.into_iter().next()?))
+    let last_of = |family: &&str| statement.rfind(&format!(".{family}"));
+    let start = FAMILIES.iter().filter_map(last_of).max()? + 1;
+    let mut table =
+        statement[start..].split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_');
+    Some(format!("read {}", table.next()?))
 }
 
 fn forward(upstream: &str, request: &[u8]) -> Option<Vec<u8>> {

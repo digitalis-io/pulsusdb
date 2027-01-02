@@ -869,7 +869,7 @@ fn valid_request(spec: &RouteSpec, method: Method) -> manifest::Req {
         req.body = spec.base_query.as_bytes().to_vec();
         return req;
     }
-    if spec.surface == Surface::CostApi {
+    if let Surface::DeliveryApi(_) = spec.surface {
         if method != Method::Get {
             req.content_type = Some("application/json");
             req.body = spec.base_query.as_bytes().to_vec();
@@ -1528,17 +1528,19 @@ fn assert_success_envelope(spec: &RouteSpec, res: &RawResponse, ctx: &str) {
         (Surface::Ingest, _) => {
             unreachable!("{ctx}: ingest routes assert via assert_ingest_family")
         }
-        (Surface::CostApi, _) => {
-            // Issue #1043: this suite's databases are built without the cost
-            // settings. What a built one answers is `costql_sources_live.rs`.
+        (Surface::DeliveryApi(language), _) => {
+            // Issues #1043 and #1146: this suite's databases are built
+            // without the languages' settings. What a built one answers is
+            // `costql_sources_live.rs` and `carbonql_publish_live.rs`.
+            let unbuilt = format!("this database was built without {language}");
             assert_eq!(
                 res.json(ctx),
                 serde_json::json!({
                     "status": "error",
                     "errorType": "unavailable",
-                    "error": "SOURCE_UNAVAILABLE: this database was built without CostQL",
+                    "error": format!("SOURCE_UNAVAILABLE: {unbuilt}"),
                 }),
-                "{ctx}: the cost routes' answer"
+                "{ctx}: the answer without the tables"
             );
         }
         (Surface::OtlpGrpc, _) => {
@@ -3284,7 +3286,7 @@ async fn writer_only_mode_reader_routes_404() {
                 );
                 assert_success_envelope(spec, &res, &ctx);
             }
-            Gate::WriterMode if spec.surface == Surface::CostApi => {
+            Gate::WriterMode if matches!(spec.surface, Surface::DeliveryApi(_)) => {
                 assert_full_route_matrix(port, spec, spawn)
             }
             Gate::WriterMode => assert_ingest_route(port, spec, spawn),
@@ -3326,7 +3328,7 @@ async fn reader_only_mode_writer_routes_404() {
                     .unwrap_or_else(|| panic!("{ctx}: must be reachable"));
                 assert_404_empty(&res, &ctx);
             }
-            Gate::WriterMode if spec.surface == Surface::CostApi => {
+            Gate::WriterMode if matches!(spec.surface, Surface::DeliveryApi(_)) => {
                 for &method in spec.methods {
                     let ctx = format!(
                         "[{spawn}] {} {} case=out-of-mode-404",

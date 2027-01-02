@@ -275,30 +275,39 @@ pub fn build_schema_blocking_with_retention(db: &str, retention_days: u32) {
     .expect("the schema-build thread");
 }
 
-/// Adds the cost tables (issue #1043), which a schema has only when both
-/// of their retentions are given. The fixtures are bills of fixed months, so
-/// these are kept for a century.
+/// Adds the cost tables (issue #1043), which a schema has only when both of
+/// their retentions are given.
 pub async fn build_cost_tables(db: &str) {
-    build_cost_tables_of(db, 1200).await;
+    build_cost_tables_of(db, OF_FIXED_MONTHS).await;
 }
 
-/// The same for bills that are kept for so many months.
-pub async fn build_cost_tables_of(db: &str, months: u32) {
+/// The same with these retentions.
+async fn build_cost_tables_of(db: &str, retention: pulsus_schema::DeliveryRetention) {
+    let params = pulsus_schema::RenderCtx {
+        cost: Some(retention),
+        ..pulsus_schema::RenderCtx::for_tests(db, SCHEMA_RETENTION_DAYS)
+    };
+    build_tables_of(db, &params, &["cost_", "focus_rows_"]).await;
+}
+
+/// Adds the carbon tables (issue #1146) in the same way.
+async fn build_carbon_tables(db: &str) {
+    let params = pulsus_schema::RenderCtx {
+        carbon: Some(OF_FIXED_MONTHS),
+        ..pulsus_schema::RenderCtx::for_tests(db, SCHEMA_RETENTION_DAYS)
+    };
+    build_tables_of(db, &params, &["carbon_"]).await;
+}
+
+/// Runs those statements of `params`'s schema that name a table of
+/// `families`.
+async fn build_tables_of(db: &str, params: &pulsus_schema::RenderCtx, families: &[&str]) {
     let client = ChClient::new(conn_config("default"))
         .await
         .unwrap_or_else(|failure| panic!("connect to build {db}: {failure}"));
-    let params = pulsus_schema::RenderCtx {
-        cost: Some(pulsus_schema::CostRetention {
-            months,
-            revision_days: 90,
-        }),
-        ..pulsus_schema::RenderCtx::for_tests(db, SCHEMA_RETENTION_DAYS)
-    };
-    for statement in pulsus_schema::rendered_statements(&params) {
-        if !["cost_", "focus_rows_"]
-            .iter()
-            .any(|family| statement.contains(&format!(" {db}.{family}")))
-        {
+    for statement in pulsus_schema::rendered_statements(params) {
+        let names = |family: &&str| statement.contains(&format!(" {db}.{family}"));
+        if !families.iter().any(names) {
             continue;
         }
         client
@@ -368,6 +377,12 @@ pub struct ScopedDb {
     name: String,
 }
 
+/// The fixtures are deliveries of fixed months.
+const OF_FIXED_MONTHS: pulsus_schema::DeliveryRetention = pulsus_schema::DeliveryRetention {
+    months: 1200,
+    revision_days: 90,
+};
+
 impl ScopedDb {
     /// Drops `name` if it is there, and hands back a guard that will drop
     /// it again when it goes out of scope.
@@ -392,9 +407,19 @@ impl ScopedDb {
         self
     }
 
-    /// The same with [`build_cost_tables_of`].
+    /// The same with the cost tables, whose bills are kept for so many months.
     pub async fn with_cost_tables_of(self, months: u32) -> Self {
-        build_cost_tables_of(&self.name, months).await;
+        let retention = pulsus_schema::DeliveryRetention {
+            months,
+            ..OF_FIXED_MONTHS
+        };
+        build_cost_tables_of(&self.name, retention).await;
+        self
+    }
+
+    /// The same with the carbon tables.
+    pub async fn with_carbon_tables(self) -> Self {
+        build_carbon_tables(&self.name).await;
         self
     }
 
