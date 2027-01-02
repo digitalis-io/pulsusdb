@@ -3255,6 +3255,121 @@ mod split_lookup {
         (phased, sent)
     }
 
+    /// A request told to stop goes no further than the end of the step it is
+    /// in: its series found, looked up, or planned. It sends nothing.
+    #[tokio::test]
+    async fn a_stopped_read_goes_no_further_than_its_step() {
+        use pulsus_clickhouse::request_memory::{self, Requests};
+        const STEPS: [&str; 3] = ["found", "looked up", "planned"];
+        for stop_at in STEPS {
+            let case = pushed_case();
+            let server = StubServer::start(case.stub);
+            let cache_server = StubServer::start(Mode::Code(60));
+            let label_cache =
+                cache_labelled(&cache_server, &case.residents, case.cap, case.labels).await;
+            let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&reached);
+            let step = Arc::new(move |step: &'static str| {
+                seen.lock().unwrap().push(step);
+                if step == stop_at {
+                    request_memory::current().expect("a request").stop();
+                }
+            });
+            let [found, looked_up, planned] = [0; 3].map(|_| Arc::clone(&step));
+            let engine = engine_over(&server, label_cache, metrics_config())
+                .await
+                .with_after_resolution(Arc::new(move || {
+                    found(STEPS[0]);
+                    Box::pin(async {})
+                }))
+                .with_after_split(Arc::new(move || looked_up(STEPS[1])))
+                .with_after_loop(Arc::new(move || planned(STEPS[2])));
+            let (tenant, before) = (tenant(None), server.answered());
+            let expr = pulsus_promql::parse(case.query).expect("parses");
+            let request = Requests::default().enter("/q", "id");
+            let read = request_memory::scope(request, engine.query(&tenant, &expr, &case.params));
+            let answer = tokio::time::timeout(std::time::Duration::from_millis(300), read).await;
+            assert!(answer.is_err(), "{stop_at}: answered");
+            let reached = reached.lock().unwrap().clone();
+            assert_eq!(reached.last(), Some(&stop_at), "{reached:?}");
+            assert_eq!(since(&server, before), [""; 0], "{stop_at}");
+        }
+    }
+
+    /// A request told to stop while its series are found reads none of them
+    /// from memory: neither here, nor on another server. Told to after that,
+    /// while this server's store is read, it asks no other server.
+    #[tokio::test]
+    async fn a_stopped_read_from_memory_reads_nowhere() {
+        use pulsus_clickhouse::request_memory::{self, Requests};
+        use pulsus_recent::members::View;
+        use pulsus_recent::peer::{PeerConfig, Peers};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // How many servers are asked, and after how many asks it is stopped.
+        for (asked, asks) in [
+            (0, None),
+            (0, Some(0)),
+            (1, None),
+            (1, Some(0)),
+            (1, Some(1)),
+        ] {
+            let (storage, labels) = (
+                StubServer::start(Mode::Code(60)),
+                StubServer::start(Mode::Code(60)),
+            );
+            let org = tenant(None);
+            // The route judges its store's age by the wall clock.
+            let at = now();
+            let held_series = cache_at(&labels, held(3), &org, at, cache_config()).await;
+            let store = Arc::new(PromqlStore::new(StoreConfig {
+                budget_bytes: 1 << 20,
+                started_ms: at - HOUR,
+            }));
+            let peers = Peers::new(PeerConfig::new("a", Vec::new(), None, "test"));
+            let route = RecentRoute::new(store, 1, 1 << 20, 1 << 20, Some(peers));
+            let others = [("b", "127.0.0.1:1")];
+            let mut params = instant(at);
+            params.peer_view = Some(Arc::new(View::fixed("test", &others[..asked])));
+            let [own, other] = [(); 2].map(|()| Arc::new(AtomicU64::new(0)));
+            let (own_hook, other_hook) = (Arc::clone(&own), Arc::clone(&other));
+            let before = storage.answered();
+            let engine = engine_over(&storage, held_series, metrics_config())
+                .await
+                .with_recent(Arc::new(route))
+                .with_recent_resolution_hook(Arc::new(move || {
+                    if let Some(asks) = asks {
+                        request_memory::current()
+                            .expect("a request")
+                            .stop_after(asks);
+                    }
+                }))
+                // Called before this server's store is read, where it is alone.
+                .with_recent_check_hook(Arc::new(move || {
+                    own_hook.fetch_add(1, Relaxed);
+                }))
+                .with_recent_peer_hook(Arc::new(move |_| {
+                    other_hook.fetch_add(1, Relaxed);
+                }));
+            let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
+            let request = Requests::default().enter("/q", "id");
+            let read = request_memory::scope(request, engine.query(&org, &expr, &params));
+            let answer = tokio::time::timeout(std::time::Duration::from_millis(300), read).await;
+            let case = format!("asked {asked}, stopped after {asks:?}");
+            assert_eq!(answer.is_err(), asks.is_some(), "{case}: answered");
+            let reached = [&own, &other].map(|calls| calls.load(Relaxed) > 0);
+            let goes_on = asks.is_none();
+            // A stop is no outcome of the read from memory.
+            assert_eq!(engine.recent_outcome().is_some(), goes_on, "{case}");
+            assert_eq!(reached[1], goes_on && asked > 0, "{case}: another server");
+            if asked == 0 {
+                assert_eq!(reached[0], goes_on, "{case}: this server's store");
+            }
+            if !goes_on {
+                assert_eq!(since(&storage, before), [""; 0], "{case}");
+            }
+        }
+    }
+
     /// (c) `count by (job) (m{job="x"})` at `NOW_MS` over 200 series the cache
     /// lists, all with `job="x"`: one group, so the grouped instant read is
     /// pushed, and its 200-series list is the accepted push's.

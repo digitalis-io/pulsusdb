@@ -3190,6 +3190,30 @@ mod tests {
         )
     }
 
+    /// A request told to stop copies no more labels out of the cache.
+    #[tokio::test]
+    async fn a_stopped_request_copies_no_more_labels() {
+        use pulsus_clickhouse::request_memory::{Requests, scope};
+        let snap = snapshot(
+            vec![
+                ("up", Fingerprint::from_raw(20), &[("job", "api")]),
+                ("up", Fingerprint::from_raw(10), &[("job", "web")]),
+            ],
+            0,
+            BASE_SWEEP_MS,
+            1,
+        );
+        let found = || match resolve_labelled(&snap, &config(), "up", &[], window(0, 1_000)) {
+            LabelledResolution::Series { pairs, .. } => pairs.len(),
+            other => panic!("expected Series, got {other:?}"),
+        };
+        for asks in [0, 1, 2] {
+            let request = Requests::default().enter("/q", "id");
+            request.stop_after(asks);
+            assert_eq!(scope(request, async { found() }).await as u64, asks);
+        }
+    }
+
     #[test]
     fn resolve_labelled_returns_fingerprints_paired_with_their_labels() {
         let snap = snapshot(

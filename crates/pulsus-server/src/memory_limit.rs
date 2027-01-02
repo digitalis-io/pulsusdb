@@ -707,6 +707,41 @@ mod tests {
         assert_eq!(rig.at(510, 1790), [0]);
     }
 
+    /// The stopped query lets go while memory is given back, too late for it:
+    /// what it freed still counts as used, and a small query has just come.
+    #[test]
+    fn one_that_lets_go_while_memory_is_given_back_ends_nobody_else() {
+        let mut rig = Rig::new(&[900, 5]);
+        rig.all[0].as_ref().unwrap().stop();
+        let mut goes = rig.all[0].take();
+        let trims = Cell::new(0);
+        let used = || Some(if trims.get() < 2 { 2100 } else { 300 } * MIB);
+        let trim = || {
+            trims.set(trims.get() + 1);
+            drop(goes.take());
+        };
+        let checked = rig.check.once(rig.start, used, trim, &rig.requests);
+        assert_eq!(checked.stopped, None, "{} trims", trims.get());
+    }
+
+    /// Small ones that finish while memory is given back do not hold off the
+    /// end of the largest: it is given back twice, and no more.
+    #[test]
+    fn those_that_keep_finishing_do_not_save_the_largest() {
+        let mut rig = Rig::new(&[900, 5, 5, 5, 5]);
+        let mut small: Vec<_> = rig.all[1..].iter_mut().map(Option::take).collect();
+        let trims = Cell::new(0);
+        let trim = || {
+            trims.set(trims.get() + 1);
+            small.pop();
+        };
+        let checked = rig
+            .check
+            .once(rig.start, || Some(2100 * MIB), trim, &rig.requests);
+        assert_eq!(trims.get(), 2);
+        assert_eq!(checked.stopped.expect("one is ended").name.path, "/0");
+    }
+
     /// Giving memory back takes a while: who came meanwhile is looked at
     /// too, and what the first look found is not lost.
     #[test]
@@ -714,13 +749,14 @@ mod tests {
         let mut rig = Rig::new(&[80, 5, 5]);
         rig.all[1].as_ref().unwrap().stop();
         rig.requests.look(rig.start - request_memory::LATE);
-        let goes = rig.all[2].take();
+        let mut goes = rig.all[2].take();
         let mut came = None;
         let trim = || {
-            drop(goes);
-            let request = rig.requests.enter("/came", "id");
-            request.handle().add((900 * MIB) as i64);
-            came = Some(request);
+            if goes.take().is_some() {
+                let request = rig.requests.enter("/came", "id");
+                request.handle().add((900 * MIB) as i64);
+                came = Some(request);
+            }
         };
         let used = || Some(1800 * MIB);
         let checked = rig.check.once(rig.start, used, trim, &rig.requests);
@@ -729,7 +765,7 @@ mod tests {
         assert!(came.is_some_and(|request| request.is_stopped()));
         let late = checked.late.iter().map(|name| &name.path);
         assert_eq!(late.collect::<Vec<_>>(), ["/1"], "seen by the first look");
-        assert!(rig.check.let_go, "what it frees is given back next time");
+        assert!(!rig.check.let_go, "what /2 freed is given back too");
     }
 
     /// One that stopped itself just before the check would is told once, by

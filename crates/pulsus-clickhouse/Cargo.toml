@@ -30,6 +30,10 @@ libc = "0.2"
 # root `[patch.crates-io]` entry redirects it to `vendor/clickhouse-types`.
 clickhouse-types = "0.1.2"
 
+[features]
+# Test seams on a request's stop signal: only test crates enable it.
+test-support = []
+
 [dev-dependencies]
 # Issue #320: the shared live-gate guard for the environment-gated
 # suites in this crate — with `PULSUS_TEST_CLICKHOUSE` absent they used to

@@ -31,6 +31,9 @@ pub struct RequestMemory {
     /// Stopped by [`fits`]: it needs more than is left.
     needs_more: AtomicBool,
     wake: tokio::sync::Notify,
+    /// Tests only: how many more asks are told to go on.
+    #[cfg(any(test, feature = "test-support"))]
+    asks_left: AtomicU64,
 }
 
 impl RequestMemory {
@@ -57,6 +60,21 @@ impl RequestMemory {
         let first = self.held.stop();
         self.wake.notify_one();
         first
+    }
+
+    /// Tests only: the request is stopped once [`stopped`] was asked `asks`
+    /// more times.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stop_after(&self, asks: u64) {
+        self.asks_left.store(asks, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn asked(&self) {
+        if self.asks_left.load(Ordering::Relaxed) == 0 {
+            self.stop();
+        }
+        self.asks_left.fetch_sub(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -139,6 +157,8 @@ impl Requests {
             held: Arc::default(),
             needs_more: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            asks_left: AtomicU64::new(u64::MAX),
         });
         let mut list = self.list();
         // Without a limit nobody looks, so those gone are taken off here too.
@@ -208,7 +228,11 @@ pub fn stopped() -> bool {
     // Not by the count: a copy for the cache is made while the thread works
     // for no request.
     MEMORY
-        .try_with(|request| request.is_stopped())
+        .try_with(|request| {
+            #[cfg(any(test, feature = "test-support"))]
+            request.asked();
+            request.is_stopped()
+        })
         .unwrap_or(false)
 }
 
