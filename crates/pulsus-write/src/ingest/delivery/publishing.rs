@@ -1,5 +1,5 @@
-//! The publication of a checked bill: once every server has its lines, it
-//! takes the tenant's next epoch, unless a newer bill of its scope has one.
+//! The publication of a checked delivery: once every server has its lines, it
+//! takes the tenant's next epoch, unless a newer one of its scope has one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use pulsus_catalogue::claim::{self, CatalogueTables, ClaimError, Standing};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::catalogue::{lines_held, newest_manifest};
-use pulsus_costql::delivery::catalogue::{HeldPart, Uuid, take_step};
-use pulsus_costql::delivery::import::LOAD_FAILED;
-use pulsus_costql::delivery::publications::{
-    NewestEpoch, PublicationRow, newest_epoch, scope_publications,
-};
-use pulsus_costql::delivery::publish::{Dates, Next, ReadyBill, next, ready};
+use pulsus_delivery::answer::Registered;
+use pulsus_delivery::catalogue::{HeldPart, Uuid, take_step};
+use pulsus_delivery::import::LOAD_FAILED;
+use pulsus_delivery::kind::DataKind;
+use pulsus_delivery::log::Event;
+use pulsus_delivery::publications::{NewestEpoch, newest_epoch, scope_publications};
+use pulsus_delivery::publish::{ExtentOf, Next, Ready, lines_held, next, ready};
+use pulsus_delivery::sources::newest_manifest;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
@@ -25,26 +26,30 @@ use super::receive::now;
 const WAIT: Duration = Duration::from_secs(10);
 const COUNT_EVERY: Duration = Duration::from_secs(1);
 
-/// Whose turn it is to take an epoch: one bill of a tenant at a time, so that
-/// only another PulsusDB can take it first.
+/// A language and a tenant.
+type Whose = (&'static str, String);
+
+/// Whose turn it is to take an epoch: one delivery of a tenant at a time in
+/// each language, so that only another PulsusDB can take it first.
 #[derive(Debug, Default)]
 pub(super) struct Turns {
-    of_tenants: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    of_tenants: Mutex<HashMap<Whose, Weak<AsyncMutex<()>>>>,
 }
 
 impl Turns {
     /// `None` when the others of this tenant take too long.
-    async fn take(&self, tenant: &str) -> Option<OwnedMutexGuard<()>> {
+    async fn take<Kind: DataKind>(&self, tenant: &str) -> Option<OwnedMutexGuard<()>> {
+        let whose = (Kind::LANGUAGE, tenant.to_owned());
         let turn = {
             let mut of_tenants = self
                 .of_tenants
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             of_tenants.retain(|_, turn| turn.strong_count() > 0);
-            let waiting = of_tenants.get(tenant).and_then(Weak::upgrade);
+            let waiting = of_tenants.get(&whose).and_then(Weak::upgrade);
             waiting.unwrap_or_else(|| {
                 let turn = Arc::default();
-                of_tenants.insert(tenant.to_owned(), Arc::downgrade(&turn));
+                of_tenants.insert(whose, Arc::downgrade(&turn));
                 turn
             })
         };
@@ -62,119 +67,129 @@ struct Try {
 }
 
 /// How the claim of an epoch ended.
-enum Claimed {
+enum Claimed<Kind: DataKind> {
     Ours,
     /// None was claimed, for this reason.
-    Not(Next),
+    Not(Next<Kind>),
 }
 
 /// Publishes `import`, which has passed its check, or records why it cannot
 /// be. A try that cannot finish leaves the import as it is.
-pub(super) async fn publish(
+pub(super) async fn publish<Kind: DataKind>(
     client: &ChClient,
     tables: &CatalogueTables,
     turns: &Turns,
-    import: &mut Committed,
+    import: &mut Committed<Kind>,
 ) {
     let began = Instant::now();
     let mut this_try = Try::default();
     let outcome = try_to_publish(client, tables, turns, import, &mut this_try)
         .await
-        .unwrap_or_else(|failure| failure.to_string());
-    tracing::info!(
-        tenant = %import.tenant,
-        import_id = %import.id,
-        epoch = this_try.epoch,
-        batches = import.parts.len(),
-        lines = import.lines(),
-        milliseconds = began.elapsed().as_millis() as u64,
-        lost_epochs = this_try.lost_epochs,
-        %outcome,
-        "a try to publish a bill has ended"
-    );
+        .unwrap_or_else(|failure| Some(failure.to_string()));
+    Kind::log(Event::PublishTried {
+        work: import.work(began),
+        tenant: &import.tenant,
+        epoch: this_try.epoch,
+        lost_epochs: this_try.lost_epochs,
+        outcome: outcome.as_deref(),
+    });
 }
 
-/// The outcome, in words.
-async fn try_to_publish(
+/// The outcome, in words. `None`: the tenant's others took too long.
+async fn try_to_publish<Kind: DataKind>(
     client: &ChClient,
     tables: &CatalogueTables,
     turns: &Turns,
-    import: &mut Committed,
+    import: &mut Committed<Kind>,
     this_try: &mut Try,
-) -> Result<String, ClaimError> {
-    let Some(dates) = dates_when_ready(client, tables, import).await? else {
+) -> Result<Option<String>, ClaimError> {
+    let Some(extent) = extent_when_ready(client, tables, import).await? else {
         return match import.attempt.is_load_overdue(now_ms()) {
             true => record(client, tables, import, LOAD_FAILED).await,
-            false => Ok("not every server has all lines yet".to_owned()),
+            false => in_words("not every server has all lines yet"),
         };
     };
-    let Some(_turn) = turns.take(&import.tenant).await else {
-        return Ok("other bills of the tenant are being published".to_owned());
+    let Some(_turn) = turns.take::<Kind>(&import.tenant).await else {
+        return Ok(None);
     };
+    let registered = &import.attempt.import.registered;
     let (tenant, source_id) = (&import.tenant, &import.attempt.import.source_id);
-    let bill = ReadyBill {
+    let ready = &Ready {
         tenant,
         source_id,
         id: &import.id,
         created_at: import.attempt.import.created_at,
         delivery: &import.delivery,
+        registered,
         parts: &import.parts,
-        dates,
+        extent: &extent,
     };
-    let scope_key = import.delivery.scope_key(source_id);
+    let scope_key = Kind::scope_key(source_id, &import.delivery, registered);
     let version = import.delivery.mapping_version;
-    let bill = &bill;
     let decide = |newest: NewestEpoch| async move {
         let seen = &newest.scope_epochs;
-        let scope = scope_publications(client, tables, tenant, scope_key, seen).await?;
+        let under_key = scope_publications::<Kind>(client, tables, tenant, scope_key, seen).await?;
         let manifests = newest_manifest(client, tables, tenant, source_id, version).await?;
-        let (newest_version, claim_id) = (manifests.newest_version(), claim::new_claim_id()?);
+        let source = Registered::read(&manifests)?;
+        let claim_id = claim::new_claim_id()?;
         Ok(next(
             &newest,
-            &scope,
-            newest_version,
-            bill,
+            &under_key,
+            &source,
+            ready,
             now_ms(),
             claim_id,
         ))
     };
-    match claim_next_epoch(client, tables, tenant, scope_key, this_try, decide).await? {
-        Claimed::Ours => Ok("published".to_owned()),
-        Claimed::Not(Next::Refused(why)) => record(client, tables, import, why.reason()).await,
-        Claimed::Not(_) => Ok("published before".to_owned()),
+    match claim_next_epoch::<Kind, _>(client, tables, tenant, scope_key, this_try, decide).await? {
+        Claimed::Ours => in_words("published"),
+        Claimed::Not(Next::Refused(kept_out)) => {
+            Kind::log(Event::KeptOut {
+                import: &import.id,
+                source_id,
+                kept_out: &kept_out,
+            });
+            record(client, tables, import, kept_out.why.reason()).await
+        }
+        Claimed::Not(_) => in_words("published before"),
     }
+}
+
+fn in_words(outcome: &str) -> Result<Option<String>, ClaimError> {
+    Ok(Some(outcome.to_owned()))
 }
 
 /// Claims the tenant's next epoch for the row that `decide` makes of the
 /// newest one, which is read before anything that `decide` reads. Is the
 /// epoch lost to another row, both are done again.
-async fn claim_next_epoch<Decided: Future<Output = Result<Next, ClaimError>>>(
+async fn claim_next_epoch<Kind, Decided>(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
     this_try: &mut Try,
     decide: impl Fn(NewestEpoch) -> Decided,
-) -> Result<Claimed, ClaimError> {
+) -> Result<Claimed<Kind>, ClaimError>
+where
+    Kind: DataKind,
+    Decided: Future<Output = Result<Next<Kind>, ClaimError>>,
+{
     // A later read has to show the epoch that was lost.
     let mut seen = 0;
     loop {
         let newest = newest_epoch(client, tables, tenant, scope_key, seen).await;
         let newest = newest.inspect_err(|failure| {
             if matches!(failure, ClaimError::NotOnEveryServer) {
-                tracing::warn!(
-                    "cost publication: not every server has all epochs of tenant {tenant} up to \
-                     its newest"
-                );
+                Kind::log(Event::EpochsMissing { tenant });
             }
         })?;
+        let epoch = newest.next();
         let row = match decide(newest).await? {
             Next::Claim(row) => *row,
             other => return Ok(Claimed::Not(other)),
         };
-        let epoch = row.epoch;
         this_try.epoch = Some(epoch);
-        match claim::claim::<PublicationRow>(client, tables, row).await {
+        match claim::claim(client, tables, row).await {
             Ok(Standing::Ours(_)) => return Ok(Claimed::Ours),
             Ok(Standing::Theirs(_)) => {
                 this_try.lost_epochs += 1;
@@ -182,10 +197,7 @@ async fn claim_next_epoch<Decided: Future<Output = Result<Next, ClaimError>>>(
             }
             Err(failure) => {
                 if matches!(failure, ClaimError::TakenUnseen) {
-                    tracing::warn!(
-                        "cost publication: epoch {epoch} of tenant {tenant} is taken and no \
-                         server shows its row"
-                    );
+                    Kind::log(Event::EpochLost { tenant, epoch });
                 }
                 return Err(failure);
             }
@@ -193,50 +205,51 @@ async fn claim_next_epoch<Decided: Future<Output = Result<Next, ClaimError>>>(
     }
 }
 
-/// The dates of the bill's lines, once every server that answers has them.
+/// The extent of its lines, once every server that answers has them.
 /// A count without an answer is as good as lines that are missing.
-async fn dates_when_ready(
+async fn extent_when_ready<Kind: DataKind>(
     client: &ChClient,
     tables: &CatalogueTables,
-    import: &Committed,
-) -> Result<Option<Dates>, ClaimError> {
+    import: &Committed<Kind>,
+) -> Result<Option<ExtentOf<Kind>>, ClaimError> {
     let batches: Vec<Uuid> = import.parts.iter().map(HeldPart::batch_id).collect();
     if batches.is_empty() {
-        return Ok(ready(&[], import.lines()));
+        return Ok(ready::<Kind::Held>(&[], import.lines()));
     }
     let source_id = &import.attempt.import.source_id;
     let deadline = Instant::now() + WAIT;
     loop {
         let tenant = &import.tenant;
-        let counted = lines_held(
+        let counted = lines_held::<Kind>(
             client,
             tables,
             tenant,
             source_id,
+            &import.delivery,
             &batches,
             deadline.into_std(),
         );
         let counted = counted.await?;
-        let dates = counted.and_then(|shards| ready(&shards, import.lines()));
-        if dates.is_some() || Instant::now() + COUNT_EVERY >= deadline {
-            return Ok(dates);
+        let extent = counted.and_then(|shards| ready(&shards, import.lines()));
+        if extent.is_some() || Instant::now() + COUNT_EVERY >= deadline {
+            return Ok(extent);
         }
         tokio::time::sleep(COUNT_EVERY).await;
     }
 }
 
 /// Claims the import's next step. Another may stand there, and is answered.
-async fn record(
+async fn record<Kind: DataKind>(
     client: &ChClient,
     tables: &CatalogueTables,
-    import: &mut Committed,
+    import: &mut Committed<Kind>,
     outcome: &str,
-) -> Result<String, ClaimError> {
+) -> Result<Option<String>, ClaimError> {
     let (tenant, identity) = (&import.tenant, &import.id.identity);
     let attempt = &mut import.attempt;
     let step = (attempt.next_step(), outcome, Vec::new());
     let step = take_step(client, tables, tenant, identity, attempt, step, now_ms()).await?;
-    Ok(step.outcome)
+    Ok(Some(step.outcome))
 }
 
 fn now_ms() -> i64 {
@@ -245,6 +258,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use pulsus_costql::publication::Dates;
     use tokio::task::JoinSet;
 
     use super::super::checking::tests::committed;
@@ -362,7 +376,7 @@ mod tests {
             cases.spawn(async move {
                 let server = counting(timeout, counts).await;
                 let began = Instant::now();
-                let dates = dates_when_ready(&server.client, &tables(), &committed()).await;
+                let dates = extent_when_ready(&server.client, &tables(), &committed()).await;
                 let seconds = began.elapsed().as_secs();
                 assert_eq!(dates.ok(), found, "{case}");
                 if found == Some(None) {
@@ -445,6 +459,7 @@ mod tests {
             ("source_holders", "UInt64"),
             ("versions", "UInt64"),
             ("newest", "UInt64"),
+            ("newest_content", "String"),
             ("registered", "UInt8"),
             ("manifest", "String"),
             ("manifest_claims", "UInt64"),
@@ -452,7 +467,7 @@ mod tests {
             ("servers", "UInt64"),
         ];
         let rows = Rows::of(&columns).text("").number(0).number(0);
-        let rows = rows.number(0).number(0).bytes(&[0]).text("");
+        let rows = rows.number(0).number(0).text("").bytes(&[0]).text("");
         Scripted::Rows(rows.number(0).number(0).number(1).compressed())
     }
 

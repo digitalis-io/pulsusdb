@@ -2,14 +2,15 @@
 //!
 //! Each object of a body has one list of its fields (`fields.rs`).
 
-use serde_json::Value;
-
-use crate::coverage::{BILL_KEYS, DAY_KEY};
-use crate::delivery::correction_style;
-use crate::fields::{
+use pulsus_delivery::fields::{
     Field, NOT_YET, Object, Place, Refusal, SentFields, check_fields, checked_body, in_order,
     list_of_texts, optional, refused, required, text_of, texts_of, true_or_false, whole_number,
 };
+use pulsus_delivery::sources::source_id;
+use serde_json::Value;
+
+use crate::bill::correction_style;
+use crate::coverage::{BILL_KEYS, DAY_KEY};
 use crate::focus::{self, Dataset, Kind, Version};
 
 const REGISTRATION: &[Field] = &[
@@ -286,16 +287,6 @@ pub enum Operand {
 }
 
 // --- The checks ---
-
-/// What `pulsus_model::is_identifier` asks of a source's ID.
-pub const SOURCE_ID_RULE: &str = "must be 1 to 150 letters, digits, '_', '.' or '-'";
-
-fn source_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    match value.as_str() {
-        Some(text) if pulsus_model::is_identifier(text.as_bytes()) => Ok(()),
-        _ => place.refuse(SOURCE_ID_RULE),
-    }
-}
 
 fn text(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value.as_str() {
@@ -669,7 +660,8 @@ fn read_column(value: Option<&Value>, place: &Place<'_>) -> Result<String, Refus
 mod tests {
     use serde_json::json;
 
-    use crate::fields::WHOLE_NUMBER_RULE;
+    use pulsus_delivery::fields::WHOLE_NUMBER_RULE;
+    use pulsus_delivery::sources::SOURCE_ID_RULE;
 
     use super::*;
 

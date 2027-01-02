@@ -41,6 +41,7 @@ pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }
 pulsus-catalogue = { path = "../pulsus-catalogue" }
 pulsus-costql = { path = "../pulsus-costql" }
+pulsus-delivery = { path = "../pulsus-delivery" }
 pulsus-logql = { path = "../pulsus-logql" }
 # M7-A5b-i: `prom_api/encode.rs`'s native-histogram wire encoder walks
 # `FloatHistogram::all_buckets` directly (the `MarshalHistogram` port) — a

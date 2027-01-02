@@ -15,11 +15,11 @@ futures.workspace = true
 http-body-util.workspace = true
 opentelemetry-proto.workspace = true
 prost.workspace = true
-# Issue #1043: a part of a bill is read, stored and claimed.
+# Issue #1043: a part of a delivery is read, stored and claimed.
 pulsus-catalogue = { path = "../pulsus-catalogue" }
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }
-pulsus-costql = { path = "../pulsus-costql" }
+pulsus-delivery = { path = "../pulsus-delivery" }
 pulsus-model = { path = "../pulsus-model" }
 # Issue #917: the recent store the metrics commit hook fills.
 pulsus-recent = { path = "../pulsus-recent" }
@@ -44,6 +44,8 @@ zstd.workspace = true
 arrow-array = { version = "57", default-features = false }
 arrow-select = "57"
 parquet = { version = "57", default-features = false, features = ["arrow", "snap"] }
+# Bills are the kind of data that the tests deliver.
+pulsus-costql = { path = "../pulsus-costql" }
 pulsus-schema-testkit = { path = "../pulsus-schema-testkit" }
 # Issue #913 part 3a: `live_cluster_landing.rs` reads what a batched push
 # stored through the metrics reader. Dev-only: pulsus-read's normal

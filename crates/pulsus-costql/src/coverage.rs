@@ -2,12 +2,12 @@
 //! Times are Unix seconds.
 
 use clickhouse::Row;
+use pulsus_delivery::fields::Refusal;
 use pulsus_model::MatchOp;
 use pulsus_re2::{compile_user_regex_anchored, re2_pattern_to_rust};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::CostError;
-use crate::fields::Refusal;
 use crate::part::line::date;
 use crate::source::{Granularity, Manifest, Registration};
 
@@ -207,11 +207,13 @@ pub struct Source {
 
 impl Source {
     pub fn of(row: &ReportedRow) -> Result<Source, CostError> {
+        // Only a body that passed is stored.
+        let not_readable = |_: Refusal| CostError::NotReadable;
         let registration =
-            Registration::parse(row.registration.as_bytes()).map_err(CostError::not_readable)?;
+            Registration::parse(row.registration.as_bytes()).map_err(not_readable)?;
         let manifest = match row.manifest.as_str() {
             "" => None,
-            content => Some(Manifest::parse(content.as_bytes()).map_err(CostError::not_readable)?),
+            content => Some(Manifest::parse(content.as_bytes()).map_err(not_readable)?),
         };
         let manifest = manifest.as_ref();
         Ok(Source {

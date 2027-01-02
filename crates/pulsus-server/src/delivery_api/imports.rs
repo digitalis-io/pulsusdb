@@ -1,7 +1,8 @@
 //! The handlers of a delivery: its create, its parts, its commit, its replay,
 //! and how it stands.
-//! What each is answered is decided in `pulsus_costql::delivery`.
+//! What each is answered is decided in [`pulsus_delivery::answer`].
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -13,36 +14,39 @@ use serde::Serialize;
 use tokio::time::Instant;
 
 use pulsus_catalogue::claim::{self, Standing};
-use pulsus_costql::bill;
-use pulsus_costql::catalogue::newest_manifest;
-use pulsus_costql::delivery::answer::{
+use pulsus_delivery::answer::{
     CommitImport, CreateImport, PART_SHA256, Registered, ReplayImport, Sent, commit_import,
     create_import, created_status, may_send_part, part_sha256, replay_import,
 };
-use pulsus_costql::delivery::catalogue::{
+use pulsus_delivery::catalogue::{
     Attempt, HeldPart, ImportRow, expire_if_due, import_attempts, new_batch_id, parts_held,
     take_step,
 };
-use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED, ImportView, Quarantine, REPLAYED};
-use pulsus_costql::delivery::publications::{Publication, scope_publications};
-use pulsus_costql::delivery::{Delivery, ImportId};
-use pulsus_costql::errors::CostError;
-use pulsus_write::ingest::costql::{ArrivingPart, Checks, Committed, Destination, Intake};
+use pulsus_delivery::create::{Delivery, ImportId};
+use pulsus_delivery::errors::DeliveryError;
+use pulsus_delivery::import::{COMMIT_STEP, COMMITTED, ImportView, Quarantine, REPLAYED};
+use pulsus_delivery::kind::DataKind;
+use pulsus_delivery::log::Event;
+use pulsus_delivery::publications::scope_publications;
+use pulsus_delivery::publish::of_scope;
+use pulsus_delivery::sources::newest_manifest;
+use pulsus_write::ingest::delivery::{ArrivingPart, Checks, Committed, Destination, Intake};
 
 use crate::app::AppState;
 use crate::chconfig;
 
-use super::request::{CostCaller, CostRequest, Refused, Storage, http_status, now_ms, storage};
+use super::request::{Caller, JsonRequest, Refused, Storage, http_status, now_ms, storage};
 
-/// `POST /api/v1/cost/sources/{source_id}/imports`.
-pub(super) async fn create(
+/// `POST /api/v1/{language}/sources/{source_id}/imports`.
+pub(crate) async fn create<Kind: DataKind>(
     State(state): State<AppState>,
     Extension(checks): Extension<Arc<Checks>>,
-    request: CostRequest,
-) -> Result<Response, Refused> {
-    let delivery = bill::delivery(&request.body)?;
-    let imports = Imports {
-        storage: storage(&state).await?,
+    request: JsonRequest,
+) -> Result<Response, Refused<Kind>> {
+    let delivery = Delivery::<Kind>::parse(&request.body)?;
+    let imports = Imports::<Kind> {
+        kind: PhantomData,
+        storage: storage::<Kind>(&state).await?,
         tenant: request.caller.tenant.as_str().to_owned(),
     };
     let source_id = request.caller.path("source_id");
@@ -52,14 +56,15 @@ pub(super) async fn create(
     Ok((status, Json(view)).into_response())
 }
 
-/// `GET /api/v1/cost/imports/{import_id}`.
-pub(super) async fn show(
+/// `GET /api/v1/{language}/imports/{import_id}`.
+pub(crate) async fn show<Kind: DataKind>(
     State(state): State<AppState>,
     Extension(checks): Extension<Arc<Checks>>,
-    caller: CostCaller,
-) -> Result<Response, Refused> {
-    let imports = Imports {
-        storage: storage(&state).await?,
+    caller: Caller,
+) -> Result<Response, Refused<Kind>> {
+    let imports = Imports::<Kind> {
+        kind: PhantomData,
+        storage: storage::<Kind>(&state).await?,
         tenant: caller.tenant.as_str().to_owned(),
     };
     let (id, attempt) = imports.named(caller.path("import_id")).await?;
@@ -67,19 +72,20 @@ pub(super) async fn show(
     Ok(Json(view).into_response())
 }
 
-/// `POST /api/v1/cost/imports/{import_id}/commit`.
-pub(super) async fn commit(
+/// `POST /api/v1/{language}/imports/{import_id}/commit`.
+pub(crate) async fn commit<Kind: DataKind>(
     State(state): State<AppState>,
     Extension(checks): Extension<Arc<Checks>>,
-    caller: CostCaller,
-) -> Result<Response, Refused> {
-    let imports = Imports {
-        storage: storage(&state).await?,
+    caller: Caller,
+) -> Result<Response, Refused<Kind>> {
+    let imports = Imports::<Kind> {
+        kind: PhantomData,
+        storage: storage::<Kind>(&state).await?,
         tenant: caller.tenant.as_str().to_owned(),
     };
     let (id, mut attempt) = imports.named(caller.path("import_id")).await?;
-    let delivery = stored_delivery(&attempt)?;
-    let mut held: Option<Vec<HeldPart>> = None;
+    let delivery = attempt.delivery()?;
+    let mut held: Option<Vec<HeldPart<Kind>>> = None;
     loop {
         match commit_import(&id, attempt.state(), &delivery, held.as_deref())? {
             CommitImport::ReadParts => {
@@ -97,18 +103,19 @@ pub(super) async fn commit(
     Ok((StatusCode::ACCEPTED, Json(view)).into_response())
 }
 
-/// `POST /api/v1/cost/imports/{import_id}/replay`.
-pub(super) async fn replay(
+/// `POST /api/v1/{language}/imports/{import_id}/replay`.
+pub(crate) async fn replay<Kind: DataKind>(
     State(state): State<AppState>,
     Extension(checks): Extension<Arc<Checks>>,
-    caller: CostCaller,
-) -> Result<Response, Refused> {
-    let imports = Imports {
-        storage: storage(&state).await?,
+    caller: Caller,
+) -> Result<Response, Refused<Kind>> {
+    let imports = Imports::<Kind> {
+        kind: PhantomData,
+        storage: storage::<Kind>(&state).await?,
         tenant: caller.tenant.as_str().to_owned(),
     };
     let (id, mut attempt) = imports.named(caller.path("import_id")).await?;
-    let delivery = stored_delivery(&attempt)?;
+    let delivery = attempt.delivery()?;
     // What its own rows refuse waits for no publication.
     if attempt.depends_on_scope(&delivery) {
         imports.read_scope_if_shown(&mut attempt, &delivery).await?;
@@ -124,14 +131,14 @@ pub(super) async fn replay(
     Ok((StatusCode::ACCEPTED, Json(view)).into_response())
 }
 
-/// `PUT /api/v1/cost/imports/{import_id}/parts/{part}`.
-pub(super) async fn send_part(
+/// `PUT /api/v1/{language}/imports/{import_id}/parts/{part}`.
+pub(crate) async fn send_part<Kind: DataKind>(
     State(state): State<AppState>,
     Extension(intake): Extension<Arc<Intake>>,
-    caller: CostCaller,
+    caller: Caller,
     headers: HeaderMap,
     body: Body,
-) -> Result<Response, Refused> {
+) -> Result<Response, Refused<Kind>> {
     let began = Instant::now();
     let sent: Vec<&[u8]> = headers
         .get_all(PART_SHA256)
@@ -139,15 +146,18 @@ pub(super) async fn send_part(
         .map(|value| value.as_bytes())
         .collect();
     let sha256 = part_sha256(&sent)?;
-    let imports = Imports {
-        storage: storage(&state).await?,
+    let imports = Imports::<Kind> {
+        kind: PhantomData,
+        storage: storage::<Kind>(&state).await?,
         tenant: caller.tenant.as_str().to_owned(),
     };
     let (id, attempt) = imports.named(caller.path("import_id")).await?;
-    let delivery = stored_delivery(&attempt)?;
+    let delivery = attempt.delivery()?;
     let (part, rows) = may_send_part(&id, attempt.state(), &delivery, caller.path("part"))?;
-    let Imports { storage, tenant } = imports;
-    let to = Destination::new(
+    let Imports {
+        storage, tenant, ..
+    } = imports;
+    let to = Destination::new::<Kind>(
         storage.client,
         storage.tables,
         chconfig::landing_suffix(&state.config),
@@ -173,19 +183,20 @@ struct PartIsHeld {
 }
 
 /// The imports of one tenant, as one request reaches them.
-struct Imports {
+struct Imports<Kind> {
+    kind: PhantomData<Kind>,
     storage: Storage,
     tenant: String,
 }
 
-impl Imports {
+impl<Kind: DataKind> Imports<Kind> {
     async fn create(
         self,
         checks: &Arc<Checks>,
-        delivery: Delivery,
+        delivery: Delivery<Kind>,
         source_id: &str,
         content: String,
-    ) -> Result<(StatusCode, ImportView), CostError> {
+    ) -> Result<(StatusCode, ImportView<Kind>), DeliveryError> {
         let Storage { client, tables } = &self.storage;
         let identity = delivery.identity(&self.tenant, source_id);
         let id = |attempt| ImportId {
@@ -193,8 +204,8 @@ impl Imports {
             attempt,
         };
         let mut newest = self.attempts(&identity).await?.pop();
-        let mut registered: Option<Registered> = None;
-        let mut scope: Option<Vec<Publication>> = None;
+        let mut registered: Option<Registered<Kind>> = None;
+        let mut under_key: Option<Vec<Kind::Publication>> = None;
         let created_at = now_ms();
         let sent = Sent {
             delivery: &delivery,
@@ -210,10 +221,14 @@ impl Imports {
                 &sent,
                 newest.as_ref(),
                 registered.as_ref(),
-                scope.as_deref(),
+                under_key.as_deref(),
             )? {
                 CreateImport::Conflict => {
-                    let scope = self.scope(source_id, &delivery).await?;
+                    // What stands under the ID, and its scope with it.
+                    let registered = newest.map(|held| held.import.registered);
+                    let registered = registered.unwrap_or_default();
+                    let under_key = self.under_key(source_id, &delivery, &registered).await?;
+                    let scope = of_scope(&under_key, source_id, &delivery);
                     let view = ImportView::conflict(delivery.rows_per_part, &scope);
                     return Ok((StatusCode::CONFLICT, view));
                 }
@@ -226,17 +241,20 @@ impl Imports {
                     let version = delivery.mapping_version;
                     let found =
                         newest_manifest(client, tables, &self.tenant, source_id, version).await?;
-                    registered = Some(bill::registered(&found)?);
+                    registered = Some(Registered::read(&found)?);
                 }
                 CreateImport::ReadScope => {
-                    scope = Some(self.scope(source_id, &delivery).await?);
+                    let kept = registered.as_ref().map(|source| source.kept(&delivery));
+                    let kept = kept.unwrap_or_default();
+                    under_key = Some(self.under_key(source_id, &delivery, &kept).await?);
                 }
                 CreateImport::Claim {
                     attempt,
                     quarantine,
-                    account_scope,
+                    registered,
                 } => {
-                    let quarantine_reason = quarantine.map_or("", Quarantine::reason);
+                    let why = quarantine.as_ref().map(|kept_out| kept_out.why);
+                    let quarantine_reason = why.map_or("", Quarantine::reason);
                     let row = ImportRow {
                         tenant_id: self.tenant.clone(),
                         identity: identity.clone(),
@@ -246,16 +264,23 @@ impl Imports {
                         content: content.clone(),
                         quarantine_reason: quarantine_reason.to_owned(),
                         validate_only: delivery.validates.is_some(),
-                        account_scope: account_scope.to_vec(),
+                        registered,
                         created_at,
                         claim_id: claim::new_claim_id()?,
                     };
                     match claim::claim(client, tables, row).await? {
                         Standing::Ours(row) => {
-                            let created = Attempt {
-                                publications: scope,
-                                ..Attempt::created(row)
-                            };
+                            if let Some(kept_out) = &quarantine {
+                                Kind::log(Event::KeptOut {
+                                    import: &id(attempt),
+                                    source_id,
+                                    kept_out,
+                                });
+                            }
+                            let mut created = Attempt::created(row);
+                            if let Some(under_key) = &under_key {
+                                created.place_among(&delivery, under_key);
+                            }
                             let status = http_status(created_status(created.state()));
                             let view = ImportView::of(&id(attempt), &delivery, &created, &[]);
                             return Ok((status, view));
@@ -272,8 +297,8 @@ impl Imports {
     }
 
     /// The import that `text` names.
-    async fn named(&self, text: &str) -> Result<(ImportId, Attempt), CostError> {
-        let none = || CostError::NoImport(text.to_owned());
+    async fn named(&self, text: &str) -> Result<(ImportId, Attempt<Kind>), DeliveryError> {
+        let none = || DeliveryError::NoImport(text.to_owned());
         // Also for what names none: a database without these tables says so.
         let id = ImportId::parse(text);
         let identity = id.as_ref().map_or(text, |id| &id.identity);
@@ -287,12 +312,16 @@ impl Imports {
         Ok((id, attempt))
     }
 
-    async fn attempts(&self, identity: &str) -> Result<Vec<Attempt>, CostError> {
+    async fn attempts(&self, identity: &str) -> Result<Vec<Attempt<Kind>>, DeliveryError> {
         let Storage { client, tables } = &self.storage;
         Ok(import_attempts(client, tables, &self.tenant, identity).await?)
     }
 
-    async fn expire(&self, identity: &str, attempt: &mut Attempt) -> Result<(), CostError> {
+    async fn expire(
+        &self,
+        identity: &str,
+        attempt: &mut Attempt<Kind>,
+    ) -> Result<(), DeliveryError> {
         let Storage { client, tables } = &self.storage;
         expire_if_due(client, tables, &self.tenant, identity, attempt, now_ms()).await?;
         Ok(())
@@ -301,9 +330,9 @@ impl Imports {
     async fn take_step(
         &self,
         id: &ImportId,
-        attempt: &mut Attempt,
+        attempt: &mut Attempt<Kind>,
         (number, outcome): (u32, &str),
-    ) -> Result<(), CostError> {
+    ) -> Result<(), DeliveryError> {
         let Storage { client, tables } = &self.storage;
         let step = (number, outcome, Vec::new());
         let (tenant, identity) = (&self.tenant, &id.identity);
@@ -311,27 +340,31 @@ impl Imports {
         Ok(())
     }
 
-    /// Every publication of the delivery's scope, the newest first.
-    async fn scope(
+    /// Every publication under the delivery's scope key, the newest first.
+    /// `registered` is what is kept of its source.
+    async fn under_key(
         &self,
         source_id: &str,
-        delivery: &Delivery,
-    ) -> Result<Vec<Publication>, CostError> {
+        delivery: &Delivery<Kind>,
+        registered: &[String],
+    ) -> Result<Vec<Kind::Publication>, DeliveryError> {
         let Storage { client, tables } = &self.storage;
-        let scope_key = delivery.scope_key(source_id);
-        Ok(scope_publications(client, tables, &self.tenant, scope_key, &[]).await?)
+        let scope_key = Kind::scope_key(source_id, delivery, registered);
+        Ok(scope_publications::<Kind>(client, tables, &self.tenant, scope_key, &[]).await?)
     }
 
     /// Reads the publications of its scope, unless `attempt` has them or is
     /// shown without them.
     async fn read_scope_if_shown(
         &self,
-        attempt: &mut Attempt,
-        delivery: &Delivery,
-    ) -> Result<(), CostError> {
+        attempt: &mut Attempt<Kind>,
+        delivery: &Delivery<Kind>,
+    ) -> Result<(), DeliveryError> {
         if attempt.publications.is_none() && attempt.is_shown_with_scope(delivery) {
-            let scope = self.scope(&attempt.import.source_id, delivery).await?;
-            attempt.publications = Some(scope);
+            let import = &attempt.import;
+            let under_key = self.under_key(&import.source_id, delivery, &import.registered);
+            let under_key = under_key.await?;
+            attempt.place_among(delivery, &under_key);
         }
         Ok(())
     }
@@ -340,9 +373,9 @@ impl Imports {
     async fn parts(
         &self,
         id: &ImportId,
-        attempt: &Attempt,
-        delivery: &Delivery,
-    ) -> Result<Vec<HeldPart>, CostError> {
+        attempt: &Attempt<Kind>,
+        delivery: &Delivery<Kind>,
+    ) -> Result<Vec<HeldPart<Kind>>, DeliveryError> {
         if !attempt.state().has_parts() {
             return Ok(Vec::new());
         }
@@ -356,9 +389,9 @@ impl Imports {
         self,
         checks: &Arc<Checks>,
         id: ImportId,
-        mut attempt: Attempt,
-    ) -> Result<ImportView, CostError> {
-        let delivery = stored_delivery(&attempt)?;
+        mut attempt: Attempt<Kind>,
+    ) -> Result<ImportView<Kind>, DeliveryError> {
+        let delivery = attempt.delivery()?;
         self.read_scope_if_shown(&mut attempt, &delivery).await?;
         let parts = self.parts(&id, &attempt, &delivery).await?;
         Ok(self.shown(checks, id, attempt, delivery, parts))
@@ -370,10 +403,10 @@ impl Imports {
         self,
         checks: &Arc<Checks>,
         id: ImportId,
-        attempt: Attempt,
-        delivery: Delivery,
-        parts: Vec<HeldPart>,
-    ) -> ImportView {
+        attempt: Attempt<Kind>,
+        delivery: Delivery<Kind>,
+        parts: Vec<HeldPart<Kind>>,
+    ) -> ImportView<Kind> {
         let view = ImportView::of(&id, &delivery, &attempt, &parts);
         let Storage { client, tables } = self.storage;
         let import = Committed {
@@ -386,9 +419,4 @@ impl Imports {
         checks.carry_on(client, tables, import);
         view
     }
-}
-
-/// The create of an import that stands: its body was accepted once.
-fn stored_delivery(attempt: &Attempt) -> Result<Delivery, CostError> {
-    bill::delivery(attempt.import.content.as_bytes()).map_err(CostError::not_readable)
 }

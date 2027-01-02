@@ -8,6 +8,9 @@ use crate::focus::{self, Column, Dataset};
 /// The table the lines go to, without what its distributed form adds.
 pub const LINE_TABLE: &str = "focus_rows_CostAndUsage";
 
+/// Lines whose ordinals divided by this are equal go to one shard.
+pub(super) const SHARD_LINES: u64 = 65_536;
+
 /// The columns before those of the specification.
 const FIRST: [&str; 4] = ["tenant_id", "source_id", "batch_id", "row_ordinal"];
 /// And after them.

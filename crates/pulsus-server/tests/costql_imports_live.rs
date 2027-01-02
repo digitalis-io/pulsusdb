@@ -26,18 +26,19 @@ use pulsus_catalogue::canonical::sha256_hex;
 use pulsus_catalogue::claim::{CatalogueTables, standing};
 use pulsus_clickhouse::{ChClient, ChConnConfig, QuerySettings};
 use pulsus_costql::bill;
-use pulsus_costql::catalogue::{ManifestRow, SourceRow, list_sources, newest_manifest};
-use pulsus_costql::delivery::ImportId;
-use pulsus_costql::delivery::catalogue::{
+use pulsus_costql::focus::Version;
+use pulsus_costql::kind::CostQl;
+use pulsus_costql::part::encode::line_columns;
+use pulsus_delivery::catalogue::{
     ImportRow, NO_BATCH, PartRow, StepRow, import_attempts, new_batch_id, newest_imports, part_key,
     parts_held,
 };
-use pulsus_costql::delivery::import::{ImportState, Quarantine};
-use pulsus_costql::errors::CostError;
-use pulsus_costql::focus::Version;
-use pulsus_costql::part::encode::line_columns;
-use pulsus_write::ingest::costql::places::Places;
-use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake, Limits};
+use pulsus_delivery::create::ImportId;
+use pulsus_delivery::errors::DeliveryError;
+use pulsus_delivery::import::{ImportState, Quarantine};
+use pulsus_delivery::sources::{ManifestRow, SourceRow, list_sources, newest_manifest};
+use pulsus_write::ingest::delivery::places::Places;
+use pulsus_write::ingest::delivery::{ArrivingPart, Destination, Intake, Limits};
 use serde_json::json;
 
 use costql::bill_lines::BillLines;
@@ -126,7 +127,7 @@ async fn totals(client: &ChClient, tenant: &str, import: &str) -> String {
     let held = of_import(tenant, import);
     value(
         client,
-        "totals",
+        "summary",
         &format!("FROM cost_import_parts WHERE {held}"),
     )
     .await
@@ -314,7 +315,7 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
             content: tenant.to_owned(),
             quarantine_reason: tenant.to_owned(),
             validate_only: false,
-            account_scope: vec![tenant.to_owned()],
+            registered: vec![tenant.to_owned()],
             created_at: own,
             claim_id: own as u128,
         };
@@ -328,7 +329,7 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
             happened_at: own,
             claim_id: own as u128,
         };
-        let part = PartRow {
+        let part = PartRow::<CostQl> {
             tenant_id,
             identity,
             attempt: 1,
@@ -337,7 +338,7 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
             bytes: 1,
             row_count: 1,
             batch_id: NO_BATCH,
-            totals: Vec::new(),
+            summary: Vec::new(),
             faults: Vec::new(),
             faults_total: own as u64,
             held_at: own,
@@ -358,11 +359,11 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
         put!("cost_import_parts", part);
     }
     for (own, tenant) in [(3, "s1"), (4, "s2")] {
-        let attempts = import_attempts(client, tables, tenant, &id.identity).await;
+        let attempts = import_attempts::<CostQl>(client, tables, tenant, &id.identity).await;
         let attempts = attempts.expect("the attempts");
         assert_eq!(attempts.len(), 1, "{tenant}");
         assert_eq!(attempts[0].import.content, tenant);
-        assert_eq!(attempts[0].import.account_scope, [tenant]);
+        assert_eq!(attempts[0].import.registered, [tenant]);
         let of_step = vec![(own, tenant.to_owned(), tenant.to_owned())];
         let [step] = &attempts[0].steps[..] else {
             panic!("{tenant}: {:?}", attempts[0].steps);
@@ -384,10 +385,10 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
         let newest = newest_imports(client, tables, tenant).await;
         let newest = newest.expect("the newest imports");
         assert_eq!(newest.len(), 1, "{tenant}");
-        assert_eq!(newest[0].state(None), STALE);
+        assert_eq!(newest[0].state::<CostQl>(None), STALE);
 
         let mut key = part_key(tenant, &id, 1);
-        let part = standing::<PartRow>(client, tables, &key).await;
+        let part = standing::<PartRow<CostQl>>(client, tables, &key).await;
         let part = part.expect("the part").expect("a row").standing;
         assert_eq!(part, (tenant.to_owned(), 1, own));
         let step = standing::<StepRow>(client, tables, &key).await;
@@ -840,7 +841,7 @@ async fn destination(database: &ScopedDb, address: &str) -> Destination {
     })
     .await
     .expect("connect to the test database");
-    Destination::new(client, tables(database), None)
+    Destination::new::<CostQl>(client, tables(database), None)
 }
 
 /// A part as the route hands it to the intake.
@@ -850,9 +851,9 @@ async fn arriving(
     import: &str,
     part: u64,
     file: &[u8],
-) -> ArrivingPart {
+) -> ArrivingPart<CostQl> {
     let id = ImportId::parse(import).expect("an import's ID");
-    let attempts = import_attempts(&to.client, &to.tables, tenant, &id.identity).await;
+    let attempts = import_attempts::<CostQl>(&to.client, &to.tables, tenant, &id.identity).await;
     let attempt = attempts.expect("the attempts").pop().expect("the import");
     let delivery = bill::delivery(attempt.import.content.as_bytes()).expect("the delivery");
     ArrivingPart {
@@ -869,7 +870,7 @@ async fn arriving(
 }
 
 /// The status and the text a part is answered.
-fn told(received: Result<(), CostError>) -> String {
+fn told(received: Result<(), DeliveryError>) -> String {
     match received {
         Ok(()) => "200".to_owned(),
         Err(refused) => format!("{} {}", refused.answer().status, refused.text()),
@@ -1289,7 +1290,7 @@ async fn a_faulty_part_is_held() {
             assert_eq!(shown.body, named, "{name}");
             let row = value(
                 &client,
-                "(batch_id, row_count, totals, faults_total)",
+                "(batch_id, row_count, summary, faults_total)",
                 &format!(
                     "FROM cost_import_parts WHERE {}",
                     of_import(tenant, &import)

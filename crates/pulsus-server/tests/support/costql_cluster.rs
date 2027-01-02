@@ -184,6 +184,7 @@ impl Cluster {
     pub fn tables(&self, cluster: &str, insert_quorum: u64) -> CatalogueTables {
         CatalogueTables {
             database: self.database.clone(),
+            language: "cost",
             cluster: Some(cluster.to_owned()),
             insert_quorum,
             log_comment: None,

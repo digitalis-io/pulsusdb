@@ -2,8 +2,10 @@
 
 use pulsus_catalogue::claim::Standing;
 
-use crate::catalogue::{ManifestRow, NewestManifest, SourceRow};
-use crate::errors::CostError;
+use crate::answer::stored_manifest;
+use crate::errors::DeliveryError;
+use crate::kind::{DataKind, SourceManifest};
+use crate::sources::{ManifestRow, NewestManifest, SourceRow};
 
 /// A registration that is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +20,7 @@ pub enum Registered {
 pub fn register_source(
     sent: &SourceRow,
     standing: &Standing<SourceRow>,
-) -> Result<Registered, CostError> {
+) -> Result<Registered, DeliveryError> {
     registered(
         standing,
         |row| row.sha256 == sent.sha256,
@@ -28,12 +30,15 @@ pub fn register_source(
 
 /// Whether a manifest may be claimed: its source exists, and none newer
 /// stands.
-pub fn may_register_manifest(sent: &ManifestRow, newest: &NewestManifest) -> Result<(), CostError> {
+pub fn may_register_manifest(
+    sent: &ManifestRow,
+    newest: &NewestManifest,
+) -> Result<(), DeliveryError> {
     if newest.registration().is_none() {
-        return Err(CostError::NoSource(sent.source_id.clone()));
+        return Err(DeliveryError::NoSource(sent.source_id.clone()));
     }
     match newest.newest_version() {
-        Some(newest) if newest > sent.mapping_version => Err(CostError::BelowNewest {
+        Some(newest) if newest > sent.mapping_version => Err(DeliveryError::BelowNewest {
             asked: sent.mapping_version,
             newest,
         }),
@@ -41,11 +46,25 @@ pub fn may_register_manifest(sent: &ManifestRow, newest: &NewestManifest) -> Res
     }
 }
 
+/// Whether `manifest` may follow the source's newest. The newest itself, sent
+/// again, is its claim's to compare.
+pub fn keeps_meaning<Kind: DataKind>(
+    manifest: &Kind::Manifest,
+    newest: &NewestManifest,
+) -> Result<(), DeliveryError> {
+    let is_below = |held: &u64| *held < manifest.mapping_version();
+    if newest.newest_version().filter(is_below).is_none() {
+        return Ok(());
+    }
+    let held = stored_manifest::<Kind>(&newest.newest_content)?;
+    Kind::keeps_meaning_of(manifest, &held).map_err(DeliveryError::OtherMeaning)
+}
+
 /// What the claim of a manifest is answered.
 pub fn register_manifest(
     sent: &ManifestRow,
     standing: &Standing<ManifestRow>,
-) -> Result<Registered, CostError> {
+) -> Result<Registered, DeliveryError> {
     registered(
         standing,
         |row| row.sha256 == sent.sha256,
@@ -57,11 +76,11 @@ fn registered<Row>(
     standing: &Standing<Row>,
     same_content: impl Fn(&Row) -> bool,
     what: impl Fn() -> String,
-) -> Result<Registered, CostError> {
+) -> Result<Registered, DeliveryError> {
     match standing {
         Standing::Ours(_) => Ok(Registered::New),
         Standing::Theirs(row) if same_content(row) => Ok(Registered::Again),
-        Standing::Theirs(_) => Err(CostError::OtherContent(what())),
+        Standing::Theirs(_) => Err(DeliveryError::OtherContent(what())),
     }
 }
 
@@ -92,7 +111,7 @@ mod tests {
         }
     }
 
-    fn text<Accepted: std::fmt::Debug>(answer: Result<Accepted, CostError>) -> String {
+    fn text<Accepted: std::fmt::Debug>(answer: Result<Accepted, DeliveryError>) -> String {
         match answer {
             Ok(accepted) => format!("{accepted:?}"),
             Err(refused) => refused.text(),

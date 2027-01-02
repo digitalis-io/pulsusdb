@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use pulsus_costql::errors::CostError;
+use pulsus_delivery::errors::DeliveryError;
 
 /// The two limits of one PulsusDB.
 #[derive(Debug)]
@@ -32,16 +32,20 @@ impl Places {
 
     /// A place for a part of `tenant`, and room for its `bytes`, each until
     /// its guard is dropped.
-    pub fn take(self: &Arc<Self>, tenant: &str, bytes: u64) -> Result<(Place, Room), CostError> {
+    pub fn take(
+        self: &Arc<Self>,
+        tenant: &str,
+        bytes: u64,
+    ) -> Result<(Place, Room), DeliveryError> {
         let mut taken = self.taken();
         let parts = taken.parts.get(tenant).copied().unwrap_or(0);
         if parts >= self.tenant_parts {
-            return Err(CostError::NotNow(format!(
+            return Err(DeliveryError::NotNow(format!(
                 "{parts} parts of this tenant are under way"
             )));
         }
         if self.spool_bytes - taken.bytes < bytes {
-            return Err(CostError::NotNow(
+            return Err(DeliveryError::NotNow(
                 "the disk space for arriving parts is taken".to_owned(),
             ));
         }
@@ -134,9 +138,9 @@ mod tests {
         );
 
         // Dropped by an error on the way, both are given back too.
-        let fails = |taken: (Place, Room)| -> Result<(), CostError> {
+        let fails = |taken: (Place, Room)| -> Result<(), DeliveryError> {
             let _taken = taken;
-            Err(CostError::NotReady)
+            Err(DeliveryError::NotReady)
         };
         drop((of_t1, of_t3, rooms));
         assert!(fails(of_t2).is_err());
