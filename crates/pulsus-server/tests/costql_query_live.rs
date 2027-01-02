@@ -300,6 +300,25 @@ async fn limits_and_refusals() {
     assert_eq!(sent_one.body, sent_both.body);
     assert_eq!(sent_one.status, 400);
 
+    // What is said of single series is that of the series that stay.
+    let by_account = "sum by (billing_account) (sum_over_time(costql:effective[84h]))";
+    let first_of_three = format!("{}&limit=1", path(by_account, noon));
+    let first_of_three = costql_days::shown(&get(server.port, "four", &first_of_three));
+    let of_a = ("A".to_owned(), "56.00".to_owned());
+    assert_eq!(amounts(&first_of_three, &["billing_account"]), [of_a]);
+    assert_eq!(
+        first_of_three["cost"]["windows"],
+        json!([{
+            "t": day(33) + 12 * HOUR,
+            "from": "2026-11-30T00:00:00Z",
+            "until": "2026-12-02T08:00:00Z",
+        }])
+    );
+    assert!(
+        warnings(&first_of_three).contains(&"results truncated due to limit".to_owned()),
+        "{first_of_three}"
+    );
+
     // The rows that a statement reads are its limit.
     let of_an_hour = "sum(sum_over_time(costql:effective{billing_account=\"A\"}[1h]))";
     let of_an_hour = path(of_an_hour, noon);
@@ -365,6 +384,16 @@ async fn limits_and_refusals() {
             Some(error) => assert_refused(&reply, 422, "execution", error),
         }
     }
+
+    // A day without the amount is no sample.
+    let setting = [("PULSUS_PROMQL_MAX_SAMPLES", "1")];
+    let limited = spawn_with(port, &database, &setting);
+    let listed = "sum(sum_over_time(costql:list{provider=\"Google Cloud\"}[1d]))";
+    let listed = path(listed, Times::Chart(day(31), day(34), DAY));
+    let one_point = costql_days::shown(&get(limited.port, "four", &listed));
+    let point = ("2026-12-01T00".to_owned(), "28.80".to_owned());
+    assert_eq!(amounts(&one_point, &[]), [point]);
+    drop(limited);
 
     let without_tables =
         ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_no_tables_it")).await;

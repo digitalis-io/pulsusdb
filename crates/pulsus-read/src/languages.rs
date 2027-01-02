@@ -46,6 +46,8 @@ pub struct LanguageTables {
 pub struct LanguageRequest {
     /// Those that [`parameters`] finds.
     pub parameters: Vec<(String, String)>,
+    /// `limit`: how many series the answer may have.
+    pub most_series: Option<usize>,
     /// When the request came, in Unix milliseconds.
     pub now_ms: i64,
 }

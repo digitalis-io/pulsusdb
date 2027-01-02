@@ -65,6 +65,7 @@ pub fn to_ask<'a>(
         parameters,
         tenant: "t1",
         now_ms: DECEMBER,
+        most_series: None,
     }
 }
 

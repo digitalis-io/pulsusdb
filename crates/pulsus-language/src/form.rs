@@ -22,6 +22,8 @@ pub struct Asked<'a> {
     pub tenant: &'a str,
     /// Read once for the request.
     pub now_ms: i64,
+    /// `limit`: how many series the answer may have.
+    pub most_series: Option<usize>,
 }
 
 /// A question in the one form that is answered.
@@ -404,6 +406,7 @@ mod tests {
             parameters,
             tenant: "t1",
             now_ms: 0,
+            most_series: None,
         };
         match read(&asked, &NOTES) {
             Err(refused) => refused.to_string(),

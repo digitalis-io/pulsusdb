@@ -156,7 +156,7 @@ pub(crate) async fn answer_cost(
             })
             .await?;
     }
-    Ok(compiled.answer())
+    Ok(compiled.answer(asked.most_series))
 }
 
 impl MetricsEngine {
@@ -177,6 +177,7 @@ impl MetricsEngine {
             parameters: &self.sent_to_language.parameters,
             tenant: tenant.as_str(),
             now_ms: self.sent_to_language.now_ms,
+            most_series: self.sent_to_language.most_series,
         };
         let answer = (language.answer)(&reading, &asked).await?;
         if let Some(facts) = facts {
@@ -196,6 +197,7 @@ impl MetricsEngine {
             series: answer.series,
             language,
             facts: answer.facts,
+            cut: answer.cut,
         };
         Ok((QueryResult::Exact(answer), annotations))
     }

@@ -17,6 +17,9 @@ pub struct Found<'a> {
     pub limits: Limits,
     /// The first of them, in Unix milliseconds.
     pub first_lacking: Option<i64>,
+    /// Whether it is in the answer, and so the windows that it was shortened
+    /// to.
+    pub has_points: bool,
 }
 
 /// What the response's member holds, in this order.
@@ -116,17 +119,24 @@ pub fn notes(
 ) -> Notes {
     let mut windows = BTreeSet::new();
     let mut unknown = Vec::new();
-    let mut at_limits: BTreeMap<Limits, Vec<(Millisecond, Reason)>> = BTreeMap::new();
+    let mut at_limits: BTreeMap<Limits, AtLimits> = BTreeMap::new();
     let nothing = all.filter(|_| found.is_empty()).map(|limits| Found {
         labels: BTreeMap::new(),
         limits,
         first_lacking: None,
+        has_points: true,
     });
     for series in found.iter().chain(&nothing) {
         let limits = series.limits;
-        let unreported = at_limits
+        let AtLimits {
+            shortened,
+            unreported,
+        } = at_limits
             .entry(limits)
-            .or_insert_with(|| at_windows(grid, limits, &mut windows));
+            .or_insert_with(|| at_windows(grid, limits));
+        if series.has_points {
+            windows.append(shortened);
+        }
         let lacking = series.first_lacking.map(Millisecond);
         let lacking = lacking.map(|time| (time, Reason::BasisUnavailable));
         let reasons = unreported.iter().copied().chain(lacking);
@@ -150,13 +160,15 @@ pub fn notes(
     }
 }
 
-/// Adds the windows that are shortened at these limits, and returns for each
-/// reason the first that has no point.
-fn at_windows(
-    grid: &Grid,
-    limits: Limits,
-    windows: &mut BTreeSet<Shortened>,
-) -> Vec<(Millisecond, Reason)> {
+/// What becomes of the windows of all series with the same limits.
+struct AtLimits {
+    shortened: BTreeSet<Shortened>,
+    /// For each reason the first that has no point.
+    unreported: Vec<(Millisecond, Reason)>,
+}
+
+fn at_windows(grid: &Grid, limits: Limits) -> AtLimits {
+    let mut shortened = BTreeSet::new();
     let mut unreported: Vec<(Millisecond, Reason)> = Vec::new();
     for number in 0..=grid.last {
         let time = || {
@@ -166,7 +178,7 @@ fn at_windows(
         match grid.window(number, limits) {
             Window::Whole => {}
             Window::Shortened(from, until) => {
-                windows.insert(Shortened {
+                shortened.insert(Shortened {
                     time: time(),
                     until: Second(until),
                     from: Second(from),
@@ -179,7 +191,10 @@ fn at_windows(
             }
         }
     }
-    unreported
+    AtLimits {
+        shortened,
+        unreported,
+    }
 }
 
 fn completeness(source: &Source) -> Completeness<'_> {
@@ -375,6 +390,7 @@ mod tests {
             labels: BTreeMap::from([("billing_account", account), ("currency", "GBP")]),
             limits,
             first_lacking,
+            has_points: true,
         }
     }
 

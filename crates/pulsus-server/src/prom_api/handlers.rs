@@ -401,6 +401,7 @@ fn query_options(
             stats_requested: params::nonempty(pairs, "stats").is_some(),
             language_request: LanguageRequest {
                 parameters: pulsus_read::languages::parameters(pairs, query),
+                most_series: limit,
                 now_ms: params::now_ms(),
             },
         },

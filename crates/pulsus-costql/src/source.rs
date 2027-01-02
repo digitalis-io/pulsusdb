@@ -186,13 +186,16 @@ impl Manifest {
         has(DAY_KEY) && BILL_KEYS.into_iter().any(has)
     }
 
+    /// The providers that it names; `None` if a line can have any other.
+    fn only_providers(&self) -> Option<&[String]> {
+        let named = self.named_providers.as_deref();
+        named.filter(|_| !self.other_providers)
+    }
+
     /// The providers its lines can have, the empty text for lines without
     /// one; `None` for any.
     pub fn providers(&self) -> Option<Vec<String>> {
-        if self.other_providers {
-            return None;
-        }
-        let mut providers = self.named_providers.clone()?;
+        let mut providers = self.only_providers()?.to_vec();
         if self.can_lack_provider() {
             providers.push(String::new());
         }
@@ -218,11 +221,7 @@ impl Manifest {
             let must = format!("must stay {stays}, {as_in}; register a new source");
             return refuse("time.granularity", must);
         }
-        let named = |manifest: &Manifest| {
-            let names = manifest.named_providers.clone();
-            names.filter(|_| !manifest.other_providers)
-        };
-        match (named(newest), named(self)) {
+        match (newest.only_providers(), self.only_providers()) {
             (None, Some(_)) => {
                 return refuse("providers", format!("must stay open to any, {as_in}"));
             }
@@ -1288,11 +1287,12 @@ mod tests {
                 Some(texts(&["P"])),
             ),
         ] {
-            assert_eq!(
-                manifest_with(fields.clone()).providers(),
-                providers,
-                "{fields}"
-            );
+            let manifest = manifest_with(fields.clone());
+            assert_eq!(manifest.providers(), providers, "{fields}");
+            let only = manifest.only_providers();
+            assert_eq!(only.is_some(), providers.is_some(), "{fields}");
+            let named = providers.iter().flatten().filter(|name| !name.is_empty());
+            assert!(named.eq(only.into_iter().flatten()), "{fields}");
         }
 
         for (keys, by_day) in [

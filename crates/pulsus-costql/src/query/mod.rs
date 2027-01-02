@@ -97,7 +97,8 @@ pub struct Compiled {
 #[derive(Debug)]
 struct TakenSeries {
     labels: Vec<String>,
-    /// `None`: a line lacks the amount.
+    limits: Limits,
+    /// Those whose windows are reported; `None`: a line lacks the amount.
     points: Vec<(u64, Option<i128>)>,
 }
 
@@ -208,102 +209,123 @@ impl Compiled {
         if self.taken.len() as u64 >= self.most_series {
             return Err(too_many_series(self.most_series));
         }
+        let limits = self.in_scope.of_series(&labels).unwrap_or(Limits::NONE);
+        let grid = &self.question.grid;
+        let is_reported = |number: u64| {
+            let number = i64::try_from(number).unwrap_or(i64::MAX);
+            !matches!(grid.window(number, limits), Window::Unreported(_))
+        };
         let points = points
             .into_iter()
+            .filter(|(number, _)| is_reported(*number))
             .map(|(number, amount)| match amount {
                 Some(amount) => money::units(&amount).map(|units| (number, Some(units))),
                 None => Some((number, None)),
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(overflow)?;
-        let shown = self.question.grid.stamps.of_each_window();
-        let count = (points.len() as u64).saturating_mul(shown);
-        self.taken.push(TakenSeries { labels, points });
+        let with_amount = points.iter().filter(|(_, units)| units.is_some()).count();
+        let count = (with_amount as u64).saturating_mul(grid.stamps.of_each_window());
+        self.taken.push(TakenSeries {
+            labels,
+            limits,
+            points,
+        });
         Ok(count)
     }
 
-    pub fn answer(self) -> Answer {
-        let Compiled {
-            question, in_scope, ..
-        } = &self;
-        let found: Vec<(Series, Limits, Option<i64>)> = self
-            .taken
-            .iter()
-            .map(|taken| {
-                let limits = in_scope.of_series(&taken.labels).unwrap_or(Limits::NONE);
-                let (series, first_lacking) = series(question, taken, limits);
-                (series, limits, first_lacking)
-            })
-            .collect();
-        let of_notes: Vec<Found<'_>> = found
-            .iter()
-            .map(|(series, limits, first_lacking)| Found {
-                labels: series
-                    .labels
-                    .iter()
-                    .map(|(name, value)| (&name[..], &value[..]))
-                    .collect(),
-                limits: *limits,
-                first_lacking: *first_lacking,
-            })
-            .collect();
+    /// `limit`: how many series it may have.
+    pub fn answer(mut self, limit: Option<usize>) -> Answer {
+        let taken = std::mem::take(&mut self.taken);
+        let question = &self.question;
+        let answered = taken.into_iter().map(|taken| answered(question, taken));
+        // One without a point is told of, and is no series of the answer.
+        let (mut shown, without): (Vec<Answered>, Vec<Answered>) =
+            answered.partition(|answered| !answered.series.points.is_empty());
+        shown.sort_by(|one, other| one.series.labels.cmp(&other.series.labels));
+        let most = limit.unwrap_or(usize::MAX);
+        let cut = shown.len() > most;
+        shown.truncate(most);
+
+        let told: Vec<Found<'_>> = shown.iter().chain(&without).map(Answered::found).collect();
         let Notes { facts, warnings } = notes::notes(
-            in_scope.sources(),
+            self.in_scope.sources(),
             &question.grid,
             question.amount,
-            &of_notes,
-            in_scope.of_all(),
+            &told,
+            self.in_scope.of_all(),
         );
-        let series = found.into_iter().map(|(series, ..)| series);
         Answer {
-            series: series.filter(|series| !series.points.is_empty()).collect(),
+            series: shown.into_iter().map(|answered| answered.series).collect(),
             facts,
             warnings,
+            cut,
         }
     }
 }
 
-/// A series as it is answered, where an empty label is no label, and the
-/// first time at which a line lacks the amount.
-fn series(question: &Question, taken: &TakenSeries, limits: Limits) -> (Series, Option<i64>) {
-    let of_lines = || question.labels.iter().zip(&taken.labels);
+/// A series as it is answered, and what is told of it.
+struct Answered {
+    series: Series,
+    limits: Limits,
+    /// The first time at which a line lacks the amount.
+    first_lacking: Option<i64>,
+}
+
+impl Answered {
+    fn found(&self) -> Found<'_> {
+        let labels = self.series.labels.iter();
+        Found {
+            labels: labels
+                .map(|(name, value)| (&name[..], &value[..]))
+                .collect(),
+            limits: self.limits,
+            first_lacking: self.first_lacking,
+            has_points: !self.series.points.is_empty(),
+        }
+    }
+}
+
+/// An empty label is no label.
+fn answered(question: &Question, taken: TakenSeries) -> Answered {
+    let TakenSeries {
+        labels,
+        limits,
+        mut points,
+    } = taken;
+    let of_lines = || question.labels.iter().zip(&labels);
     let currency = of_lines()
         .find(|(label, _)| registry::is_currency(label))
         .map_or("", |(_, value)| value);
-    let grid = &question.grid;
-    let mut reported: Vec<(u64, Option<i128>)> = taken
-        .points
-        .iter()
-        .copied()
-        .filter(|(number, _)| {
-            let number = i64::try_from(*number).unwrap_or(i64::MAX);
-            !matches!(grid.window(number, limits), Window::Unreported(_))
-        })
-        .collect();
-    reported.sort_unstable_by_key(|(number, _)| *number);
-    let lacking = reported.iter().find(|(_, units)| units.is_none());
-    let first_lacking = lacking.and_then(|(number, _)| grid.stamps.of_window(*number).next());
-    let points = reported
+    let stamps = &question.grid.stamps;
+    points.sort_unstable_by_key(|(number, _)| *number);
+    let lacking = points.iter().find(|(_, units)| units.is_none());
+    let first_lacking = lacking.and_then(|(number, _)| stamps.of_window(*number).next());
+    let amounts = points
         .iter()
         .filter_map(|(number, units)| Some((number, money::print((*units)?, currency))))
         .flat_map(|(number, amount)| {
-            let times = grid.stamps.of_window(*number);
+            let times = stamps.of_window(*number);
             times.map(move |time| (time, amount.clone()))
-        })
-        .collect();
+        });
     let fixed = registry::LABELS
         .iter()
         .filter_map(|label| Some((label, label.value.fixed(question.amount)?)));
-    let series = Series {
-        labels: of_lines()
-            .map(|(label, value)| (*label, value.as_str()))
-            .chain(fixed)
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(label, value)| (label.name.to_owned(), value.to_owned()))
-            .collect(),
-        points,
-    };
-    (series, first_lacking)
+    let mut shown: Vec<(String, String)> = of_lines()
+        .map(|(label, value)| (*label, value.as_str()))
+        .chain(fixed)
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(label, value)| (label.name.to_owned(), value.to_owned()))
+        .collect();
+    shown.sort_unstable();
+    Answered {
+        series: Series {
+            points: amounts.collect(),
+            labels: shown,
+        },
+        limits,
+        first_lacking,
+    }
 }
 
 #[cfg(test)]
@@ -352,10 +374,11 @@ mod tests {
             ("cost_kind", "money"),
         ];
         let labels = labels.iter().chain(&fixed);
+        let labels = labels.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+        let mut labels: Vec<(String, String)> = labels.collect();
+        labels.sort();
         Series {
-            labels: labels
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
+            labels,
             points: points
                 .iter()
                 .map(|(time, amount)| (*time, (*amount).to_owned()))
@@ -382,7 +405,7 @@ mod tests {
         let rows = [(19, "200"), (0, "-20"), (9, "130.012")];
         assert_eq!(take(&mut two, &GBP, &rows), Ok(3));
         assert_eq!(take(&mut two, &["", "JPY", "JPY"], &[(1, "1234")]), Ok(1));
-        let answer = two.answer();
+        let answer = two.answer(None);
         assert_eq!(
             answer.series,
             [
@@ -416,7 +439,7 @@ mod tests {
         let mut same = compiled(&fixed, three_points, 2);
         assert_eq!(take(&mut same, &GBP, &[(0, "330.012")]), Ok(3));
         let points = [0, 1, 2].map(|day| (DECEMBER + day * DAY, "330.01"));
-        assert_eq!(same.answer().series, [series(&of_gbp, &points)]);
+        assert_eq!(same.answer(None).series, [series(&of_gbp, &points)]);
 
         // One series more than may be.
         let mut three = compiled(BY_PROVIDER, chart, 2);
@@ -503,12 +526,12 @@ mod tests {
         let mut of_four = ask(chart, &four_sources());
         assert!(of_four.statement().is_some());
         let of_a = [(0, "24"), (1, "1"), (2, "null"), (3, "null")];
-        assert_eq!(take(&mut of_four, &["A", "GBP", "GBP"], &of_a), Ok(4));
+        assert_eq!(take(&mut of_four, &["A", "GBP", "GBP"], &of_a), Ok(2));
         let of_b = [(1, "1"), (2, "null")];
-        assert_eq!(take(&mut of_four, &["B", "GBP", "GBP"], &of_b), Ok(2));
+        assert_eq!(take(&mut of_four, &["B", "GBP", "GBP"], &of_b), Ok(1));
         let of_c = [(4, "null")];
-        assert_eq!(take(&mut of_four, &["C", "USD", "USD"], &of_c), Ok(1));
-        let answer = of_four.answer();
+        assert_eq!(take(&mut of_four, &["C", "USD", "USD"], &of_c), Ok(0));
+        let answer = of_four.answer(None);
         let shown: Vec<_> = answer
             .series
             .iter()
@@ -540,8 +563,8 @@ mod tests {
         let chart = Times::chart(first, first + 5 * DAY, DAY);
         let mut of_one = ask(chart, &days);
         let lacking = [(2, "null"), (3, "null")];
-        assert_eq!(take(&mut of_one, &["A", "GBP", "GBP"], &lacking), Ok(2));
-        let answer = of_one.answer();
+        assert_eq!(take(&mut of_one, &["A", "GBP", "GBP"], &lacking), Ok(0));
+        let answer = of_one.answer(None);
         assert_eq!(answer.series, []);
         let expected = [
             entry("A", 3, early),
@@ -554,7 +577,7 @@ mod tests {
         let empty = ask(chart, &days);
         assert!(empty.statement().is_some());
         assert_eq!(
-            unknown(&empty.answer()),
+            unknown(&empty.answer(None)),
             [entry("", 3, early), entry("", 7, late)]
         );
 
@@ -563,11 +586,11 @@ mod tests {
         let after = Times::instant(DECEMBER + 4 * DAY);
         let outside = ask(after, &days);
         assert!(outside.statement().is_none());
-        assert_eq!(unknown(&outside.answer()), [entry("", 35, late)]);
+        assert_eq!(unknown(&outside.answer(None)), [entry("", 35, late)]);
         for rows in [&four_sources()[3..], &[]] {
             let nothing = ask(after, rows);
             assert!(nothing.statement().is_none());
-            assert_eq!(unknown(&nothing.answer()), []);
+            assert_eq!(unknown(&nothing.answer(None)), []);
         }
 
         // One with nothing complete counts as it came, and holds nothing back.
@@ -591,5 +614,56 @@ mod tests {
             until(&[nothing_complete.clone(), main]),
             "2026-12-02 08:00:00"
         );
+    }
+
+    /// What speaks of single series is that of the series that stay.
+    #[test]
+    fn a_limit_on_the_series() {
+        let by_account = "sum by (billing_account) (sum_over_time(costql:list[84h]))";
+        let noon = Times::instant(DECEMBER + 2 * DAY + DAY / 2);
+        let answer = |limit: Option<usize>| {
+            let asked = asked(by_account, noon, 9);
+            let mut of_four = asked.compiled(&four_sources()).expect("it reads");
+            for (account, currency, amount) in [
+                ("C", "USD", "3"),
+                ("B", "GBP", "2"),
+                ("A", "GBP", "1"),
+                ("D", "GBP", "null"),
+            ] {
+                let taken = take(&mut of_four, &[account, currency, currency], &[(0, amount)]);
+                assert!(taken.is_ok(), "{account}");
+            }
+            of_four.answer(limit)
+        };
+        let accounts = |answer: &Answer| -> Vec<String> {
+            let labels = answer
+                .series
+                .iter()
+                .map(|series| series.labels[0].1.clone());
+            labels.collect()
+        };
+        let until = |answer: &Answer| -> Vec<String> {
+            let facts: serde_json::Value = serde_json::from_str(&answer.facts).expect("JSON");
+            let windows = facts["windows"].as_array().cloned().unwrap_or_default();
+            let until = windows.iter().map(|window| window["until"].as_str());
+            until
+                .map(|time| time.unwrap_or_default().to_owned())
+                .collect()
+        };
+        let (of_a, of_b) = ("2026-12-02T08:00:00Z", "2026-12-02T00:00:00Z");
+        for (limit, shown, windows, cut) in [
+            (None, &["A", "B", "C"][..], &[of_b, of_a][..], false),
+            (Some(3), &["A", "B", "C"], &[of_b, of_a], false),
+            (Some(2), &["A", "B"], &[of_b, of_a], true),
+            (Some(1), &["A"], &[of_a], true),
+        ] {
+            let answer = answer(limit);
+            assert_eq!(accounts(&answer), shown, "{limit:?}");
+            assert_eq!(until(&answer), windows, "{limit:?}");
+            assert_eq!(answer.cut, cut, "{limit:?}");
+            // One without a point was never among them.
+            let of_d = ("D".to_owned(), 33, "basis_unavailable".to_owned());
+            assert_eq!(unknown(&answer), [of_d], "{limit:?}");
+        }
     }
 }
