@@ -6593,15 +6593,16 @@ mod tests {
         let whole = crate::plan::plan_with_charts(&expr, params(at_ms, at_ms, 0)).unwrap();
         assert!(!whole.charts.is_empty(), "{query}: a chart");
         let mut data = data_of(&whole);
-        for chart in &whole.charts {
+        let points = whole.charts.iter().map(|chart| {
             let moments = params(chart.start_ms, chart.end_ms, chart.step_ms);
             let mut inner = plan(&chart.expr, moments).unwrap();
             inner.inner = true;
             match evaluate(&inner, &data_of(&inner)).unwrap() {
-                QueryValue::Matrix(points) => data.push_chart(points),
+                QueryValue::Matrix(points) => points,
                 other => panic!("{query}: {other:?}"),
             }
-        }
+        });
+        data.set_charts(points.collect());
         [
             evaluate(&here, &data_of(&here)).unwrap(),
             evaluate(&whole, &data).unwrap(),

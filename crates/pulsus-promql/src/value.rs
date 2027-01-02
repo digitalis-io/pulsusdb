@@ -339,7 +339,25 @@ pub struct SeriesData {
     tail_from_ms: Option<i64>,
     /// Issue #1171: the points of the plan's charts
     /// ([`crate::plan::QueryPlan::charts`]), in their order.
-    charts: Vec<MaterializedSubquery>,
+    charts: Box<[MaterializedSubquery]>,
+}
+
+/// A chart's series as the windows over them look at them, in the order of
+/// their names and labels.
+fn chart_points(series: Vec<RangeSeries>) -> MaterializedSubquery {
+    let mut series: Vec<MaterializedSeries> = series
+        .into_iter()
+        .map(|one_series| MaterializedSeries {
+            labels: one_series.labels,
+            metric_name: one_series.metric_name,
+            drop_name: one_series.drop_name,
+            samples: one_series.points.into_iter().map(inner_sample).collect(),
+        })
+        .collect();
+    series.sort_by(|one, other| {
+        (&one.metric_name, &one.labels).cmp(&(&other.metric_name, &other.labels))
+    });
+    MaterializedSubquery { series }
 }
 
 /// A chart's point as a sample that a window looks at.
@@ -404,21 +422,9 @@ impl SeriesData {
         self.pushed.insert(self_pos, node);
     }
 
-    /// Issue #1171: the next chart of the plan, with the points it gave.
-    pub fn push_chart(&mut self, series: Vec<RangeSeries>) {
-        let mut series: Vec<MaterializedSeries> = series
-            .into_iter()
-            .map(|one_series| MaterializedSeries {
-                labels: one_series.labels,
-                metric_name: one_series.metric_name,
-                drop_name: one_series.drop_name,
-                samples: one_series.points.into_iter().map(inner_sample).collect(),
-            })
-            .collect();
-        series.sort_by(|one, other| {
-            (&one.metric_name, &one.labels).cmp(&(&other.metric_name, &other.labels))
-        });
-        self.charts.push(MaterializedSubquery { series });
+    /// Issue #1171: the points of each of the plan's charts, in their order.
+    pub fn set_charts(&mut self, charts: Vec<Vec<RangeSeries>>) {
+        self.charts = charts.into_iter().map(chart_points).collect();
     }
 
     /// Issue #1171: the points of the plan's chart `index`. Who evaluates a

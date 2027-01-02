@@ -13166,14 +13166,13 @@ async fn a_window_from_a_level() {
     ];
     let land = land_lines(DB_WINDOW_LEVEL.name(), &lines, from, end);
     let ten_before = end - 10 * MIN;
-    let levels = [no_tenant(); 0];
     let built = build(
         DB_WINDOW_LEVEL.name(),
         DEFAULTS,
         &land,
         from,
         ten_before,
-        &levels,
+        &[],
     )
     .await;
     let engine = built.pushed_engine(None).await;

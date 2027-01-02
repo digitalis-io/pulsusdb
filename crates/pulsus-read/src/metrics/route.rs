@@ -154,7 +154,7 @@ pub(super) fn decide(
     // in a wider mean (issue #1171).
     let lattice = match (levels, planned.width, routes.as_mut()) {
         (Some(lv), Some(width), Some(routes))
-            if planned.kind == Kind::Range =>
+            if planned.kind == Kind::Range && !planned.plan.inner =>
         {
             rollup::lattice_grid(plan, grid, lv, width, routes).map(|(l, g)| (Arc::clone(lv), l, g))
         }
@@ -194,7 +194,7 @@ pub(super) fn decide(
             for sel in &mut plan.selectors {
                 let arm = match (&routing, routes.as_mut()) {
                     (Some((_, res)), Some(routes)) => {
-                        select(routes, sel, &params, planned.kind, *res, false)
+                        select(routes, sel, &params, planned.kind, *res, planned.plan.inner)
                     }
                     _ => Arm::Raw,
                 };

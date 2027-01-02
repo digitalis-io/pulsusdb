@@ -1446,9 +1446,7 @@ impl MetricsEngine {
             self.read_selectors(&mut compiled, budget, explain.as_deref_mut())
                 .await?
         };
-        for points in charts.points {
-            data.push_chart(points);
-        }
+        data.set_charts(charts.points);
         let reads = compiled.route.reads;
         // D9: a statement counted a native-histogram sample of a routed
         // selector: every read returned, or was read again for, the raw

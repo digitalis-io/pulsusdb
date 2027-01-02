@@ -337,7 +337,7 @@ pub enum RangeSource {
     Selector(SelectorId),
     Subquery(Box<SubqueryPlan>),
     /// Issue #1171: a subquery whose inner expression is read as a chart.
-    Chart(ChartWindow),
+    Chart(Box<ChartWindow>),
 }
 
 /// Issue #1171: the window `[range:step] (offset o)? (@ t)?` over the points
@@ -1237,7 +1237,7 @@ pub struct QueryPlan {
     /// Issue #1171: the charts that the query's [`RangeSource::Chart`]s read,
     /// in the order of the query, equal ones once. Empty in a plan of
     /// [`plan`].
-    pub charts: Vec<InnerChart>,
+    pub charts: Box<[InnerChart]>,
     /// Issue #1171: [`plan_with_charts`] gives this query a chart.
     pub can_chart: bool,
     /// Issue #1171: this is the plan of an [`InnerChart`], set by who plans
@@ -1521,7 +1521,7 @@ fn plan_with(expr: &Expr, params: PlanParams, with_charts: bool) -> Result<Query
                 params,
                 uses_duration_expr: false,
                 match_nodes: false,
-                charts: Vec::new(),
+                charts: Box::default(),
                 can_chart: false,
                 inner: false,
             });
@@ -1569,7 +1569,7 @@ fn plan_with(expr: &Expr, params: PlanParams, with_charts: bool) -> Result<Query
                 params,
                 uses_duration_expr,
                 match_nodes: false,
-                charts: Vec::new(),
+                charts: Box::default(),
                 can_chart: false,
                 inner: false,
             });
@@ -1595,7 +1595,7 @@ fn plan_with(expr: &Expr, params: PlanParams, with_charts: bool) -> Result<Query
         params,
         uses_duration_expr,
         match_nodes,
-        charts,
+        charts: charts.into(),
         can_chart: possible && !compares,
         inner: false,
     })
@@ -2515,7 +2515,7 @@ fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<RangeSource
         Some(chart) => {
             planner.selectors.truncate(before.0);
             planner.match_nodes = before.1;
-            RangeSource::Chart(chart)
+            RangeSource::Chart(Box::new(chart))
         }
         None => RangeSource::Subquery(Box::new(window)),
     })
@@ -2554,9 +2554,7 @@ fn inner_chart(
         && reads_a_metric
         && without_gaps
         && !planner.request_time.get()
-        && moments.last_ms - moments.first_ms >= LEAST_CHART_MS
-        // To come: no window has a chart yet.
-        && false;
+        && moments.last_ms - moments.first_ms >= LEAST_CHART_MS;
     planner.charts.possible |= is_a_chart;
     if !(is_a_chart && planner.charts.wanted) {
         return None;
@@ -7868,7 +7866,7 @@ mod tests {
         let expr = parse(query).unwrap_or_else(|e| panic!("{query}: {e}"));
         let with = plan_with_charts(&expr, params).unwrap_or_else(|e| panic!("{query}: {e}"));
         let without = plan(&expr, params).unwrap();
-        assert_eq!(without.charts, [], "{query}: not asked for");
+        assert_eq!(without.charts[..], [], "{query}: not asked for");
         for planned in [&with, &without] {
             assert_eq!(planned.can_chart, !with.charts.is_empty(), "{query}");
         }
