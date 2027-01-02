@@ -6595,8 +6595,7 @@ mod tests {
         let mut data = data_of(&whole);
         let points = whole.charts.iter().map(|chart| {
             let moments = params(chart.start_ms, chart.end_ms, chart.step_ms);
-            let mut inner = plan(&chart.expr, moments).unwrap();
-            inner.inner = true;
+            let inner = crate::plan::plan_chart(&chart.expr, moments).unwrap();
             match evaluate(&inner, &data_of(&inner)).unwrap() {
                 QueryValue::Matrix(points) => points,
                 other => panic!("{query}: {other:?}"),
@@ -6651,6 +6650,67 @@ mod tests {
             let want = if hint == Gauge { Gauge } else { Unknown };
             assert_eq!(histogram(&by_chart).counter_reset_hint, want, "{hint:?}");
             assert!(histogram(&by_chart).bits_eq(&histogram(&here)), "{hint:?}");
+        }
+    }
+
+    /// Issue #1171: a chart's histograms keep their buckets, as a subquery's
+    /// do, whatever stands around them: here two of equal count and sum are
+    /// told apart by their buckets.
+    #[test]
+    fn histograms_of_a_chart_keep_their_buckets() {
+        const STEP: i64 = 300_000;
+        let samples: Vec<Sample> = (0..=60)
+            .map(|index: i64| {
+                let mut sample = count_hist(index * STEP, 4);
+                sample.h.as_mut().unwrap().positive_spans[0].offset = (index % 2) as i32;
+                sample
+            })
+            .collect();
+        for (query, want) in [
+            (
+                "last_over_time(histogram_count(m == m offset 5m)[4h:5m])",
+                None,
+            ),
+            (
+                "last_over_time(histogram_count(m == m offset 10m)[4h:5m])",
+                Some(4.),
+            ),
+        ] {
+            for value in here_and_by_chart(query, 60 * STEP, &samples) {
+                let QueryValue::Vector(vector) = value else {
+                    panic!("{query}: {value:?}");
+                };
+                let got: Vec<f64> = vector.iter().map(|one| one.v).collect();
+                assert_eq!(got, Vec::from_iter(want), "{query}");
+            }
+        }
+    }
+
+    /// Issue #1171: a chart inside a short window, and two that differ by the
+    /// sign of a zero, give what the samples do.
+    #[test]
+    fn charts_give_what_the_samples_do() {
+        const STEP: i64 = 300_000;
+        let samples: Vec<Sample> = (0..=60)
+            .map(|index: i64| Sample::float(index * STEP, (61 - index) as f64))
+            .collect();
+        for (query, want) in [
+            // Each sample is one less than the one before, so four hours'
+            // highest is their first: 50, 49 and 48 from the three moments.
+            ("avg_over_time(max_over_time(m[4h:5m])[15m:5m])", 49.),
+            (
+                "max_over_time((m / 0)[4h:5m]) + max_over_time((m / -0)[4h:5m])",
+                f64::NAN,
+            ),
+        ] {
+            for value in here_and_by_chart(query, 60 * STEP, &samples) {
+                let QueryValue::Vector(vector) = value else {
+                    panic!("{query}: {value:?}");
+                };
+                let got: Vec<f64> = vector.iter().map(|one| one.v).collect();
+                let right = got.len() == 1 && (got[0] == want || got[0].is_nan() && want.is_nan());
+                assert!(right, "{query}: {got:?}, want {want}");
+            }
         }
     }
 

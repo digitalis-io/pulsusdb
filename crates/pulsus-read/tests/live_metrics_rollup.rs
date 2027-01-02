@@ -12776,7 +12776,7 @@ fn highest_by_seven_minutes(peak: i64, spread: i64) -> f64 {
 }
 
 /// T4's queries; `{at}` stands for a time in seconds.
-const WINDOWS: [&str; 27] = [
+const WINDOWS: [&str; 28] = [
     "max_over_time(sum(rate(cpu_total[5m]))[2d:5m])",
     "max_over_time(sum(rate(cpu_total[5m]))[2d:1m])",
     "max_over_time(sum(rate(cpu_total[5m]))[6h:])",
@@ -12804,6 +12804,7 @@ const WINDOWS: [&str; 27] = [
     "max_over_time(sum(rate(cpu_total[5m]))[1d:7m] offset 1h)",
     "max_over_time(sum(rate(cpu_total[5m]))[1d:5m]) - min_over_time(sum(rate(cpu_total[5m]))[1d:5m])",
     "sum(mem_bytes) / max_over_time(sum(mem_bytes)[1d:5m])",
+    "avg_over_time(max_over_time(sum(rate(cpu_total[5m]))[1d:5m])[15m:5m])",
 ];
 
 /// The series of an answer in the order they came, each with its points.
@@ -13072,8 +13073,8 @@ async fn one_limit_for_all_charts() {
 }
 
 /// **T15** (issue #1171): the samples of the first of three days are deleted
-/// and the levels stay. A window reads the peak of that day from the level;
-/// one that no level fits has nothing of it.
+/// and the levels stay. A window reads the peak of that day from the level,
+/// inside a short window too; one that no level fits has nothing of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peak_older_than_the_samples() {
     skip_unless_live!();
@@ -13086,13 +13087,14 @@ async fn a_peak_older_than_the_samples() {
     );
     exec(&built.admin, &delete).await;
     let engine = built.pushed_engine(None).await;
-    let whole = ask(
-        &engine,
-        &no_tenant(),
+    let mut highest = Vec::new();
+    for query in [
         "max_over_time(sum(rate(cpu_total[5m]))[3d:5m])",
-        &range(end, end, 0),
-    )
-    .await;
+        "avg_over_time(max_over_time(sum(rate(cpu_total[5m]))[3d:5m])[15m:5m])",
+    ] {
+        let answer = ask(&engine, &no_tenant(), query, &range(end, end, 0)).await;
+        highest.push((query, answer.points()));
+    }
     let from_the_samples = ask(
         &engine,
         &no_tenant(),
@@ -13101,8 +13103,11 @@ async fn a_peak_older_than_the_samples() {
     )
     .await;
     built.finish().await;
-    let highest = the_value(&whole);
-    assert!(nearly(highest, 1.2), "{highest}");
+    for (query, points) in highest {
+        let values: Vec<f64> = points.into_values().collect();
+        let right = values.len() == 1 && nearly(values[0], 1.2);
+        assert!(right, "{query}: {values:?}");
+    }
     assert_eq!(from_the_samples.points(), BTreeMap::new());
 }
 

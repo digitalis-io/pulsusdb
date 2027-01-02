@@ -1491,6 +1491,14 @@ pub fn plan_with_charts(expr: &Expr, params: PlanParams) -> Result<QueryPlan, Pr
     plan(expr, params)
 }
 
+/// The plan of an [`InnerChart`]: `expr` over the chart's own moments, with the
+/// charts that stand inside its windows.
+pub fn plan_chart(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
+    let mut planned = plan_with_charts(expr, params)?;
+    planned.inner = true;
+    Ok(planned)
+}
+
 /// Plans `expr` into a [`QueryPlan`] against `params`.
 pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
     plan_with(expr, params, false)
@@ -7974,6 +7982,100 @@ mod tests {
         }
     }
 
+    /// **T1** (W4): a long window inside another is a chart at the moments of
+    /// the one around it, where that one is none itself.
+    #[test]
+    fn a_long_window_in_a_short_one_has_its_chart() {
+        let at = asked(WHOLE_HOUR, WHOLE_HOUR, 0);
+        let hourly = asked(WHOLE_HOUR - AN_HOUR, WHOLE_HOUR, AN_HOUR);
+        let five = 5 * A_MINUTE;
+        let sum = "sum(rate(x[5m]))";
+        let month = 30 * A_DAY;
+        for (query, params, want, first, last) in [
+            // Seen from ten and five minutes before the end, and from it.
+            (
+                format!("avg_over_time(max_over_time({sum}[30d:5m])[15m:5m])"),
+                at,
+                sum.to_string(),
+                -month - five,
+                0,
+            ),
+            (
+                format!("avg_over_time(max_over_time({sum}[30d:5m] offset 1h)[15m:5m])"),
+                at,
+                sum.to_string(),
+                -month - five - AN_HOUR,
+                -AN_HOUR,
+            ),
+            (
+                format!("avg_over_time(max_over_time({sum}[30d:5m])[15m:5m] offset 1h)"),
+                at,
+                sum.to_string(),
+                -month - five - AN_HOUR,
+                -AN_HOUR,
+            ),
+            (
+                format!("avg_over_time(max_over_time({sum}[30d:5m])[15m:5m] @ 1764914400)"),
+                hourly,
+                sum.to_string(),
+                -month - five - A_DAY,
+                -A_DAY,
+            ),
+            // From the 15 minutes before each of two hours.
+            (
+                format!("avg_over_time(max_over_time({sum}[30d:5m])[15m:5m])"),
+                hourly,
+                sum.to_string(),
+                -month - five - AN_HOUR,
+                0,
+            ),
+            // Two short ones around it.
+            (
+                format!(
+                    "max_over_time(avg_over_time(max_over_time({sum}[30d:5m])[15m:5m])[10m:5m])"
+                ),
+                at,
+                sum.to_string(),
+                -month - 2 * five,
+                0,
+            ),
+            // The short one ends with the request, and the long one does not.
+            (
+                format!("avg_over_time((max_over_time({sum}[30d:5m]) + end())[15m:5m])"),
+                at,
+                sum.to_string(),
+                -month - five,
+                0,
+            ),
+            // The one around it is a chart, which has the inner one.
+            (
+                format!("max_over_time(avg_over_time({sum}[1d:5m])[30d:1h])"),
+                at,
+                format!("avg_over_time({sum}[1d:5m])"),
+                AN_HOUR - month,
+                0,
+            ),
+        ] {
+            assert_eq!(
+                charts_of(&query, params),
+                [(want, first, last, params_step(&query))],
+                "{query}"
+            );
+        }
+        // Four hours apart, the quarters of an hour need an hour each.
+        let apart = asked(WHOLE_HOUR - A_DAY, WHOLE_HOUR, 4 * AN_HOUR);
+        let query = format!("avg_over_time(max_over_time({sum}[1h:5m])[15m:5m])");
+        assert_eq!(charts_of(&query, apart), [], "{query}");
+    }
+
+    /// The step of the chart of `query`: by the hour if its outer window is.
+    fn params_step(query: &str) -> i64 {
+        match query.contains(":1h]") {
+            true => AN_HOUR,
+            false => 5 * A_MINUTE,
+        }
+    }
+
     /// **T1**: what stays as it was.
     #[test]
     fn a_window_has_no_chart() {
@@ -8052,6 +8154,11 @@ mod tests {
         );
         assert_eq!(
             windows_of("max_over_time(sum(x)[1d:5m]) - min_over_time(sum(x)[1d:1m])"),
+            (2, vec![0, 1], none.clone())
+        );
+        // A zero and a negative zero divide to other infinities.
+        assert_eq!(
+            windows_of("max_over_time((x / 0)[1d:5m]) + max_over_time((x / -0)[1d:5m])"),
             (2, vec![0, 1], none)
         );
         assert_eq!(
