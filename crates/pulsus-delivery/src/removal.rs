@@ -370,6 +370,7 @@ impl Run<'_> {
             .set("limit", 0)
             .set("offset", 0)
             .set("join_use_nulls", 0)
+            .set("additional_table_filters", "{}")
             .replica_connect_timeout()
     }
 

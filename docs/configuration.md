@@ -319,6 +319,8 @@ If PulsusDB warns each day that a removal is unfinished, the warning has ClickHo
 
 A new server that answers alone before it has copied `cost_publications` could make a report leave out a bill: see "Topology requirement".
 
+PulsusDB's database user must see every row of its tables. A row policy or a filter on them is not supported: a bill that PulsusDB cannot see looks like one that was never published, and its lines would be removed.
+
 ### Tiering
 
 With `PULSUS_STORAGE_POLICY` and `PULSUS_COLD_VOLUME` set, `schema/schema.sh` gives each table of a family a second TTL rule that moves its parts to the cold volume. A family whose move age equals `PULSUS_RETENTION_DAYS` gets no move rule.
