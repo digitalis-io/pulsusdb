@@ -917,6 +917,7 @@ docs/query-to-sql.md	logql/exec/query.rs:212	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/fold.rs:543	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/params.rs:121	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/pipeline.rs:1366	no_name_the_target_file_holds
+docs/query-to-sql.md	logql/plan.rs:1769	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/predicate.rs:1582	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/predicate.rs:1652	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/predicate.rs:2786	no_name_the_target_file_holds
@@ -955,9 +956,7 @@ docs/query-to-sql.md	pkg/util/marshal/query.go:301	not_in_this_repository
 docs/query-to-sql.md	pkg/util/marshal/query.go:322-324	not_in_this_repository
 docs/query-to-sql.md	plan.rs:1569	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1678	ambiguous_basename
-docs/query-to-sql.md	plan.rs:1696	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1751	ambiguous_basename
-docs/query-to-sql.md	plan.rs:1769	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1770	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1772	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1773	ambiguous_basename
