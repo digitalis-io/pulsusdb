@@ -610,6 +610,101 @@ async fn engine_returns_exact_samples_across_shards_via_the_local_product_mode_f
     drop_database(&shard1_bootstrap, db).await;
 }
 
+/// The lists of a dashboard, for a pattern on the name and hours that the
+/// label cache does not hold: names, labels, values and series, of every
+/// shard.
+#[tokio::test]
+async fn lists_for_a_pattern_on_the_name_answer_on_the_cluster() {
+    skip_unless_live!();
+
+    let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_name_pattern");
+    let shard1_bootstrap = init_clustered_db(db).await;
+    let shard1 = ChClient::new(shard1_config("default"))
+        .await
+        .expect("connect shard1 (local reads)");
+    let shard2 = ChClient::new(shard2_config("default"))
+        .await
+        .expect("connect shard2");
+    let bucket = historical_bucket();
+    for (metric_name, first) in [("http_errors", 1), ("http_requests", 41), ("up", 81)] {
+        let fps: Vec<u64> = (first..first + 40).collect();
+        seed_dist(db, metric_name, &fps, bucket).await;
+        wait_for_cross_shard_split(&shard1, &shard2, db, metric_name, &fps).await;
+    }
+
+    let [cache_client, engine_client] = [
+        ChClient::new(shard1_config(db)),
+        ChClient::new(shard1_config(db)),
+    ];
+    let cache = Arc::new(LabelCache::new(
+        cache_client.await.expect("connect cache client"),
+        cache_config_dist(db),
+    ));
+    cache.refresh().await.expect("refresh");
+    let engine = MetricsEngine::new(
+        engine_client.await.expect("connect engine client"),
+        cache,
+        engine_config_dist(db),
+    );
+
+    // {__name__=~"http_.*"}
+    let filters = [pulsus_read::DiscoveryFilter {
+        metric_name: None,
+        name_matchers: vec![pulsus_read::LabelMatcher {
+            key: "__name__".to_string(),
+            op: pulsus_read::MatchOp::Re,
+            value: "http_.*".to_string(),
+        }],
+        matchers: Vec::new(),
+    }];
+    let window = DataWindow {
+        start_ms: bucket,
+        end_ms: bucket,
+    };
+    let tenant = no_tenant();
+    let labels = engine.label_names(&tenant, &filters, window).await;
+    let names = engine.label_values(&tenant, "__name__", &filters, window);
+    let jobs = engine.label_values(&tenant, "job", &filters, window);
+    let series = engine.series(&tenant, &filters, window).await;
+    let lists = [
+        ("labels", labels),
+        ("names", names.await),
+        ("values of job", jobs.await),
+        (
+            "series",
+            series.map(|found| {
+                let texts: std::collections::BTreeSet<String> =
+                    found.iter().map(|labels| format!("{labels:?}")).collect();
+                texts.into_iter().collect()
+            }),
+        ),
+    ];
+    let got = lists.map(|(list, answer)| (list, answer.map_err(|error| error.to_string())));
+    let want = |texts: &[&str]| {
+        Ok(texts
+            .iter()
+            .map(|text| text.to_string())
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(
+        got,
+        [
+            ("labels", want(&["__name__", "job"])),
+            ("names", want(&["http_errors", "http_requests"])),
+            ("values of job", want(&["api"])),
+            (
+                "series",
+                want(&[
+                    r#"[("__name__", "http_errors"), ("job", "api")]"#,
+                    r#"[("__name__", "http_requests"), ("job", "api")]"#,
+                ])
+            ),
+        ]
+    );
+
+    drop_database(&shard1_bootstrap, db).await;
+}
+
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct C1Row {
     fingerprint: u128,
