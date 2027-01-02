@@ -814,6 +814,36 @@ fn asked_of_four_sources() -> Vec<Asked> {
             &[MAIN_TO, TWO_TO],
             &[late("", "GBP", "billed", third)],
         ),
+        // Windows that overlap: of A's the first holds the charge without a
+        // list cost and the second does not; B's all end after its cutoff.
+        Asked {
+            basis: "list",
+            ..asked(
+                &format!("sum by (billing_account) (sum_over_time(costql:list{GOOGLE}[11h]))"),
+                by_hour,
+                vec![(account_a, "GBP", vec![(second + 8 * HOUR, "13.20")])],
+                vec![(account_a, "GBP", vec![(second + 8 * HOUR, "92.40")])],
+                said(
+                    &[
+                        MAIN_TO,
+                        TWO_TO,
+                        "no list cost on some charges: 1 series lacks points, the first at \
+                         2026-12-02T07:00:00Z",
+                    ],
+                    &[MAIN, TWO],
+                    &[],
+                    &[
+                        lacks(
+                            &metric(account_a, "GBP", "list"),
+                            second + 7 * HOUR,
+                            "basis_unavailable",
+                        ),
+                        late(account_a, "GBP", "list", second + 9 * HOUR),
+                        late(account_b, "GBP", "list", second + 7 * HOUR),
+                    ],
+                ),
+            )
+        },
         // At the limits of one source.
         asked(
             &of_a("1h"),

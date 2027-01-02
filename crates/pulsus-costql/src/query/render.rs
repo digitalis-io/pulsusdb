@@ -17,7 +17,8 @@ pub struct Statement {
 }
 
 const COST_POINTS: &str = "\
-SELECT labels, groupArray((point, if(missing = 0, toString(amount), NULL))) AS points
+WITH {is_reported} AS is_reported
+SELECT labels, groupArrayIf((point, assumeNotNull(toString(amount))), missing = 0 AND is_reported) AS points, minOrNullIf(point, missing > 0 AND is_reported) AS first_lacking
 FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount, sum(part_missing) AS missing
       FROM (WITH toUnixTimestamp(ChargePeriodStart) * 1000 AS start_ms
             SELECT [{labels}] AS labels,
@@ -70,6 +71,9 @@ pub struct Reported {
     /// Where figures differ between them.
     pub starts: Levels<u32>,
     pub cutoffs: Levels<u32>,
+    /// The windows that each figure shows, the second one not among them.
+    pub windows_from: Levels<u32>,
+    pub windows_until: Levels<u32>,
 }
 
 /// The costs.
@@ -92,7 +96,18 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
     let matchers = conditions(question, LINE, |label| Some(expression(label, amount)));
     let (starts, of_starts) = bounds(Side::Start, &reported.starts, amount);
     let (cutoffs, of_cutoffs) = bounds(Side::Cutoff, &reported.cutoffs, amount);
+    // The rows of a series have its labels alone.
+    let in_labels = |tells: Tells| {
+        let mut labels = question.labels.iter();
+        let at = labels.position(|label| label.tells == Some(tells));
+        format!("labels[{}]", at.map_or(0, |at| at + 1))
+    };
+    let (from, mut of_windows) = level_of("reported_from", &reported.windows_from, in_labels);
+    let (until, of_until) = level_of("reported_until", &reported.windows_until, in_labels);
+    of_windows.extend(of_until);
+    let is_reported = format!("point >= {from} AND point < {until}");
     let sql = COST_POINTS
+        .replace("{is_reported}", &is_reported)
         .replace("{labels}", &labels.join(", "))
         .replace("{amount}", amount.column)
         .replace("{lines}", &format!("{}.{}", bills.database, bills.lines))
@@ -112,6 +127,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
         sql,
         parameters: named(batches.parameters)
             .chain(named(numbers))
+            .chain(of_windows)
             .chain(of_starts)
             .chain(of_cutoffs)
             .chain(named([most]))
@@ -174,6 +190,19 @@ fn bounds(side: Side, levels: &Levels<u32>, amount: &CostName) -> (String, Vec<(
     if levels.lists.iter().all(|list| list.values.is_empty()) {
         return (String::new(), Vec::new());
     }
+    let in_lines = |tells: Tells| expression(telling(tells), amount);
+    let (limit, parameters) = level_of(name, levels, in_lines);
+    let condition = format!("{LINE}toUnixTimestamp(ChargePeriodStart) {compared} {limit}");
+    (condition, parameters)
+}
+
+/// The number that `levels` gives for the figure of a row, and its
+/// parameters. `column`: where the row has what a list goes by.
+fn level_of(
+    name: &str,
+    levels: &Levels<u32>,
+    column: impl Fn(Tells) -> String,
+) -> (String, Vec<(String, String)>) {
     let mut limit = format!("{{{name}_other:UInt32}}");
     let mut parameters = Vec::new();
     let lists = levels.lists.iter().enumerate();
@@ -181,11 +210,7 @@ fn bounds(side: Side, levels: &Levels<u32>, amount: &CostName) -> (String, Vec<(
         if list.values.is_empty() {
             continue;
         }
-        let columns: Vec<String> = list
-            .by
-            .iter()
-            .map(|tells| expression(telling(*tells), amount))
-            .collect();
+        let columns: Vec<String> = list.by.iter().map(|tells| column(*tells)).collect();
         let (key, kind) = match columns.as_slice() {
             [column] => (column.clone(), "String"),
             _ => (format!("({})", columns.join(", ")), "Tuple(String, String)"),
@@ -206,8 +231,7 @@ fn bounds(side: Side, levels: &Levels<u32>, amount: &CostName) -> (String, Vec<(
         parameters.push((format!("{name}_values_{i}"), times));
     }
     parameters.push((format!("{name}_other"), levels.other.to_string()));
-    let condition = format!("{LINE}toUnixTimestamp(ChargePeriodStart) {compared} {limit}");
-    (condition, parameters)
+    (limit, parameters)
 }
 
 /// A key of a list as the text of an array's element.

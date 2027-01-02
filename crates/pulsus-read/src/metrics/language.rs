@@ -47,12 +47,14 @@ impl Sendable for LinesRead {
     }
 }
 
-/// A row of the answer: a series' labels, and its points as the numbers of
-/// their windows and their amounts, null where a line lacks it.
+/// A row of the answer: a series' labels, its points as the numbers of their
+/// windows and their amounts, and the first window in which a line lacks the
+/// amount.
 #[derive(Debug, clickhouse::Row, serde::Serialize, serde::Deserialize)]
 struct LineRow {
     labels: Vec<String>,
-    points: Vec<(u64, Option<String>)>,
+    points: Vec<(u64, String)>,
+    first_lacking: Option<u64>,
 }
 
 impl MetricsEngine {
@@ -93,7 +95,7 @@ impl MetricsEngine {
                 trace.language(language.member, &costs, true);
             }
             self.read_language(&asked, costs, |row: LineRow| {
-                let points = compiled.take(row.labels, row.points)?;
+                let points = compiled.take(row.labels, row.points, row.first_lacking)?;
                 budget.charge(points).map_err(ReadError::QueryTooBroad)
             })
             .await?;
