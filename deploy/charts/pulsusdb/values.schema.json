@@ -442,6 +442,7 @@
             "promql_max_samples": { "type": "integer", "minimum": 1, "maximum": 50000000000 },
             "cost_max_series": { "type": "integer", "minimum": 1, "maximum": 1000000 },
             "cost_max_rows_read": { "type": "integer", "minimum": 1 },
+            "carbon_max_series": { "type": "integer", "minimum": 1, "maximum": 1000000 },
             "promql_lookback": { "$ref": "#/definitions/humanDuration" },
             "logql_scan_budget_bytes": { "$ref": "#/definitions/logqlScanBudgetBytes" },
             "traceql_tag_lookback": { "$ref": "#/definitions/positiveHumanDuration" }

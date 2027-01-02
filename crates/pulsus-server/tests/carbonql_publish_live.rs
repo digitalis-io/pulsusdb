@@ -117,16 +117,10 @@ fn assert_another_source(logged: &Logged, import: &str, source_id: &str, owning_
 /// What is logged of `import`, which has passed its check as `tenant`'s
 /// first, and has been published as the tenant's first.
 fn assert_logged(logged: &Logged, tenant: &str, import: &str) {
-    assert_checked(
-        logged,
-        tenant,
-        import,
-        false,
-        "parts=1 lines=3 outcome=validated faults=0",
-    );
+    assert_checked(logged, tenant, import, false, (3, "validated", 0));
     let sentence = "a try to publish emissions has ended";
     assert_eq!(
-        logged.said_of(import, sentence),
+        logged.said_of(import, sentence, "published"),
         format!(
             "pulsus_write::ingest::carbonql::publishing: {sentence} tenant={tenant} \
              source_id=gcp-main import_id={import} epoch=1 batches=1 lines=3 lost_epochs=0 \
@@ -135,13 +129,21 @@ fn assert_logged(logged: &Logged, tenant: &str, import: &str) {
     );
 }
 
-fn assert_checked(logged: &Logged, tenant: &str, import: &str, validate_only: bool, rest: &str) {
+/// What is logged of its check: the rows, the outcome and the faults.
+fn assert_checked(
+    logged: &Logged,
+    tenant: &str,
+    import: &str,
+    validate_only: bool,
+    (lines, outcome, faults): (u64, &str, u64),
+) {
     let sentence = "emissions have been checked";
     assert_eq!(
-        logged.said_of(import, sentence),
+        logged.said_of(import, sentence, outcome),
         format!(
             "pulsus_write::ingest::carbonql::checking: {sentence} tenant={tenant} \
-             source_id=gcp-main import_id={import} validate_only={validate_only} {rest}"
+             source_id=gcp-main import_id={import} validate_only={validate_only} parts=1 \
+             lines={lines} outcome={outcome} faults={faults}"
         )
     );
 }
@@ -496,12 +498,12 @@ async fn another_tenant_and_a_trial(setting: &mut Setting<'_>) {
     assert_eq!(sender.commit("t1", &faulty).status, 202);
     let shown = sender.checked("t1", &faulty);
     assert_eq!(state_of(&shown), "failed", "{}", shown.body);
-    let rest = "parts=1 lines=1 outcome=failed faults=6";
-    assert_checked(setting.on_x, "t1", &faulty, true, rest);
+    let failed = (1, "failed", 6);
+    assert_checked(setting.on_x, "t1", &faulty, true, failed);
     let faulty = wrong.send(sender, "t1", &wrong.delivery("faulty", E3_TIME));
     assert_eq!(sender.commit("t1", &faulty).status, 202);
     assert_eq!(state_of(&sender.ended("t1", &faulty)), "failed");
-    assert_checked(setting.on_x, "t1", &faulty, false, rest);
+    assert_checked(setting.on_x, "t1", &faulty, false, failed);
     // Without rows there is nothing that a publication would wait for.
     let empty = Month::of_lines(Vec::new());
     let of_nothing = empty.send(sender, "t1", &trial(&empty, "empty trial"));

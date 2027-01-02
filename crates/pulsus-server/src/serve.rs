@@ -1133,8 +1133,9 @@ async fn ensure_schema_then_connect(
 
 /// The startup checks as one read request (issue #803): one client of the
 /// bootstrap pool, bound to one server, runs the version gate, the name
-/// check and the retention read; when that server fails, the whole
-/// sequence runs once more on another healthy one.
+/// check, the retention read and the look for the emissions' tables; when
+/// that server fails, the whole sequence runs once more on another healthy
+/// one.
 async fn startup_checks(
     pool: &Arc<ChPool>,
     config: &Config,
@@ -1159,7 +1160,9 @@ async fn startup_checks(
                 check_server_names(&client, required).await?;
                 // Issue #497: the retention comes from the database, never
                 // a setting.
-                read_schema_retention(&client, config).await
+                let retention_days = read_schema_retention(&client, config).await?;
+                crate::chconfig::look_for_carbon_tables(&client, config).await?;
+                Ok(retention_days)
             }
             .await;
             Attempt {

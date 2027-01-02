@@ -4,6 +4,8 @@
 //! names, labels and values beside those of the metrics.
 
 use futures::future::BoxFuture;
+use pulsus_carbonql::query::figures;
+use pulsus_carbonql::query::render::CarbonTables;
 use pulsus_costql::query::{Asking, BillTables};
 use pulsus_language::answer::Answer;
 use pulsus_language::error::LanguageError;
@@ -15,7 +17,7 @@ use pulsus_promql::QueryPlan;
 use crate::logql::error::ReadError;
 use crate::metrics::MetricMeta;
 pub use crate::metrics::language::Reading;
-use crate::metrics::language::{accepts, answer_cost};
+use crate::metrics::language::{accepts, answer_carbon, answer_cost};
 use crate::metrics::matcher::DiscoveryFilter;
 
 mod tenants;
@@ -75,9 +77,25 @@ static COST: Language = Language {
     },
 };
 
+static CARBON: Language = Language {
+    namespace: Namespace::Carbon,
+    parameters: "carbon_",
+    member: "carbon",
+    answer: |reading, asked| Box::pin(answer_carbon(reading, asked)),
+    // No list has its names yet.
+    pickers: Pickers {
+        sources: "carbon_sources",
+        names: Vec::new,
+        has: |_, _| false,
+        list: |_, _, _| Ok(None),
+        refusal: |_, code| figures::refusal(code),
+    },
+};
+
 /// The language of a beginning of names.
 pub fn language(namespace: Namespace) -> &'static Language {
     match namespace {
+        Namespace::Carbon => &CARBON,
         Namespace::Cost => &COST,
     }
 }
@@ -90,6 +108,7 @@ fn all() -> impl Iterator<Item = &'static Language> {
 #[derive(Debug, Clone, Default)]
 pub struct LanguageTables {
     pub cost: Option<BillTables>,
+    pub carbon: Option<CarbonTables>,
 }
 
 impl LanguageTables {
@@ -109,6 +128,14 @@ pub struct LanguageRequest {
     pub most_series: Option<usize>,
     /// When the request came, in Unix milliseconds.
     pub now_ms: i64,
+}
+
+impl Language {
+    /// Those of `parameters` that are this language's.
+    pub fn own(&self, parameters: &[(String, String)]) -> Vec<(String, String)> {
+        let is_own = |(name, _): &&(String, String)| name.starts_with(self.parameters);
+        parameters.iter().filter(is_own).cloned().collect()
+    }
 }
 
 impl PartialEq for Language {
@@ -301,7 +328,13 @@ mod tests {
         ] {
             assert_eq!(prefix_of(&query), Some("costql:"), "{query}");
         }
+        let carbon = "sum_over_time(carbonql:emissions[1d])";
+        for query in [carbon.to_owned(), format!("up + {carbon}")] {
+            assert_eq!(prefix_of(&query), Some("carbonql:"), "{query}");
+        }
         for query in [
+            "emissions",
+            "x_carbonql:emissions",
             "up",
             "{__name__=~\"costql:.*\"}",
             "1 + 1",
@@ -327,6 +360,11 @@ mod tests {
         assert_eq!(parameters(&[pair("query", "up")], &["up # cost_x=1"]), []);
         let of_two = parameters(&[], &["up", "# cost_x=1\nup"]);
         assert_eq!(of_two, [pair("cost_x", "1")]);
+
+        // Each language is told its own.
+        let sent = parameters(&[pair("cost_x", "1"), pair("carbon_x", "2")], &["up"]);
+        let own: Vec<Vec<(String, String)>> = all().map(|language| language.own(&sent)).collect();
+        assert_eq!(own, [[pair("carbon_x", "2")], [pair("cost_x", "1")]]);
     }
 
     /// As a handler makes it of a `match[]`.
@@ -519,9 +557,7 @@ mod tests {
             let name = format!("{}x", namespace.prefix());
             let found = of_name(&name).expect("it has a language");
             assert_eq!(found.namespace, *namespace);
-            let names = (found.pickers.names)();
-            assert!(!names.is_empty());
-            for (name, _) in names {
+            for (name, _) in (found.pickers.names)() {
                 assert_eq!(Namespace::of_name(name), Some(*namespace), "{name}");
             }
         }

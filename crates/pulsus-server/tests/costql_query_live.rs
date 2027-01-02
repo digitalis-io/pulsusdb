@@ -27,6 +27,8 @@ mod costql_whole_bills;
 mod live_db;
 #[path = "support/lossy_proxy.rs"]
 mod lossy_proxy;
+#[path = "support/pushed_metrics.rs"]
+mod pushed_metrics;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -61,6 +63,7 @@ use costql_whole_bills::{
 };
 use live_db::ScopedDb;
 use lossy_proxy::{Fault, LossyProxy};
+use pushed_metrics::pushed;
 
 macro_rules! skip_unless_live {
     () => {
@@ -491,49 +494,6 @@ async fn bills_come_meanwhile(port: u16, database: ScopedDb, limit: Option<u64>)
     (reply, of_bills)
 }
 
-/// A remote write of `names`, each with `job="a"`, a sample, a description
-/// and an exemplar at `now`, in milliseconds.
-fn pushed(names: &[&str], now: i64) -> Vec<u8> {
-    use prost::Message;
-    use pulsus_write::protocols::remote_write::{
-        Exemplar, Label, MetricMetadataProto, Sample, TimeSeries, WriteRequest,
-    };
-    let label = |name: &str, value: &str| Label {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    };
-    let request = WriteRequest {
-        timeseries: names
-            .iter()
-            .map(|name| TimeSeries {
-                labels: vec![label("__name__", name), label("job", "a")],
-                samples: vec![Sample {
-                    value: 1.0,
-                    timestamp: now,
-                }],
-                histograms: Vec::new(),
-                exemplars: vec![Exemplar {
-                    labels: vec![label("trace_id", "abc")],
-                    value: 1.0,
-                    timestamp: now,
-                }],
-            })
-            .collect(),
-        metadata: names
-            .iter()
-            .map(|name| MetricMetadataProto {
-                r#type: 2,
-                metric_family_name: (*name).to_owned(),
-                help: "h".to_owned(),
-                unit: String::new(),
-            })
-            .collect(),
-    };
-    snap::raw::Encoder::new()
-        .compress_vec(&request.encode_to_vec())
-        .expect("compress the write")
-}
-
 /// The headers of a remote write of `t1`.
 const REMOTE_WRITE: [(&str, &str); 2] = [
     ("x-scope-orgid", "t1"),
@@ -542,7 +502,7 @@ const REMOTE_WRITE: [(&str, &str); 2] = [
 
 /// Stores `up{job="a"}` at `seconds`, and waits until it is found.
 async fn with_up(server: &Server, seconds: i64) {
-    let sent = pushed(&["up"], seconds * 1_000);
+    let sent = pushed(seconds * 1_000, &[("up", 1.0)]);
     let reply = call(server.port, "POST", "/api/v1/write", &REMOTE_WRITE, sent);
     assert!(reply.status < 300, "{}: {}", reply.status, reply.body);
     let times = Some((seconds - 600, seconds + 60));
@@ -630,7 +590,7 @@ async fn a_pushed_cost_name() {
     let server = spawn(port, &database);
     let now = chrono::Utc::now().timestamp();
 
-    let sent = pushed(&["up", "costql:legacy"], now * 1_000);
+    let sent = pushed(now * 1_000, &[("up", 1.0), ("costql:legacy", 1.0)]);
     let reply = call(server.port, "POST", "/api/v1/write", &REMOTE_WRITE, sent);
     assert_eq!((reply.status, reply.body.trim_end()), (400, REFUSED));
 
@@ -2722,6 +2682,24 @@ async fn one_state_of_the_bills() {
         assert_eq!(held, before, "{tenant}");
         assert_eq!(pounds_of(tenant), after, "{tenant}");
     }
+    // The connection breaks during either statement.
+    for after in [0, 1] {
+        proxy.lay_after(SECOND, after, Fault::LoseInsert);
+        assert_lost(&get(port, "t1", &path));
+    }
+}
+
+/// The answer when the connection to ClickHouse broke.
+fn assert_lost(reply: &Reply) {
+    let body: Value = serde_json::from_str(&reply.body).expect("JSON");
+    let error = body["error"].as_str().unwrap_or_default();
+    let says_so = error.starts_with("SOURCE_UNAVAILABLE: ") && error.ends_with("; send it again");
+    assert_eq!(
+        (reply.status, &body["errorType"], says_so),
+        (503, &json!("unavailable"), true),
+        "{}",
+        reply.body
+    );
 }
 
 /// T20. Bills are kept for two months.

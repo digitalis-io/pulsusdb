@@ -176,9 +176,10 @@ pub(super) async fn query_impl(
 ) -> Result<Response, ApiError> {
     let query = params::get(&pairs, "query").ok_or(ParamError::MissingQuery)?;
     let expr = pulsus_promql::parse(query)?;
+    let now_ms = params::now_ms();
     let at_ms = match params::nonempty(&pairs, "time") {
         Some(v) => params::parse_time(v)?,
-        None => params::now_ms(),
+        None => now_ms,
     };
     // Issue #471 M2: the `timeout` request parameter, read on `/query`
     // and `/query_range` only. Parsed here, before any engine work, so an
@@ -187,7 +188,7 @@ pub(super) async fn query_impl(
         Some(v) => Some(params::parse_timeout(v)?),
         None => None,
     };
-    let (lookback_ms, opts) = query_options(&pairs, query, headers)?;
+    let (lookback_ms, opts) = query_options(&pairs, query, headers, now_ms)?;
     let query_params = MetricQueryParams {
         start_ms: at_ms,
         end_ms: at_ms,
@@ -311,7 +312,7 @@ pub(super) async fn query_range_impl(
         Some(v) => Some(params::parse_timeout(v)?),
         None => None,
     };
-    let (lookback_ms, opts) = query_options(&pairs, query, headers)?;
+    let (lookback_ms, opts) = query_options(&pairs, query, headers, params::now_ms())?;
     // Issue #948: one membership view for the whole request, its copy and
     // its tails included.
     let query_params = MetricQueryParams {
@@ -390,6 +391,7 @@ fn query_options(
     pairs: &[(String, String)],
     query: &str,
     headers: &HeaderMap,
+    now_ms: i64,
 ) -> Result<(Option<i64>, ResponseOptions), ParamError> {
     let lookback_ms = params::parse_lookback_delta(params::nonempty(pairs, "lookback_delta"))?;
     let limit = params::parse_truncation_limit(params::get(pairs, "limit"))?;
@@ -402,7 +404,7 @@ fn query_options(
             language_request: LanguageRequest {
                 parameters: pulsus_read::languages::parameters(pairs, &[query]),
                 most_series: limit,
-                now_ms: params::now_ms(),
+                now_ms,
             },
         },
     ))
@@ -535,8 +537,9 @@ fn with_recent_header(
 fn reads_a_selector(expr: &Expr) -> bool {
     match expr {
         Expr::VectorSelector(_) | Expr::MatrixSelector(_) => true,
-        Expr::Aggregate(a) => {
-            reads_a_selector(&a.expr) || a.param.as_deref().is_some_and(reads_a_selector)
+        Expr::Aggregate(aggregate) => {
+            reads_a_selector(&aggregate.expr)
+                || aggregate.param.as_deref().is_some_and(reads_a_selector)
         }
         Expr::Unary(u) => reads_a_selector(&u.expr),
         Expr::Binary(b) => reads_a_selector(&b.lhs) || reads_a_selector(&b.rhs),
@@ -1209,6 +1212,9 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(super) use tests::test_state;
+
+#[cfg(test)]
 mod tests {
     /// Issue #917: the server deadline set at entry is the expiry, however
     /// late the handler computes it; a shorter `timeout` runs from now.
@@ -1299,7 +1305,7 @@ mod tests {
     use crate::app::BuildInfo;
     use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
 
-    fn test_state() -> AppState {
+    pub(in crate::prom_api) fn test_state() -> AppState {
         AppState {
             pool: Arc::new(RwLock::new(None)),
             retention_days: std::sync::Arc::new(std::sync::OnceLock::from(7)),

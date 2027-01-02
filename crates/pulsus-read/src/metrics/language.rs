@@ -3,18 +3,21 @@
 
 use std::sync::{Mutex, PoisonError};
 
+use pulsus_carbonql::query::figures::{self, FigureRow};
+use pulsus_carbonql::query::question::{Filters, SourceRow, UnreadPattern};
+use pulsus_carbonql::query::render::Asking;
 use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
 use pulsus_costql::query::bills::BillRow;
 use pulsus_costql::query::{BillTables, Next};
 use pulsus_language::answer::Answer;
-use pulsus_language::error::LanguageError;
+use pulsus_language::error::{Code, LanguageError};
 use pulsus_language::form::Asked;
 use pulsus_language::lists::{Labels, ListRead, Picked, Wanted};
 use pulsus_language::statement::Statement;
 use pulsus_model::Tenant;
-use pulsus_promql::Annotations;
 use pulsus_promql::parser::Expr;
+use pulsus_promql::{Annotations, PromqlError};
 
 use super::compiled::Planned;
 use super::exec::{
@@ -23,6 +26,7 @@ use super::exec::{
 use super::explain::Trace;
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::promql_recent::Kind;
+use super::re2_authority::InvalidRegex;
 use super::series::name_accepts;
 use crate::languages::{Language, LanguageTables, picked};
 use crate::logql::error::ReadError;
@@ -115,13 +119,27 @@ impl<'a> Reading<'a> {
             self.budget.charge(points).map_err(ReadError::QueryTooBroad)
         };
         let read = self.engine.dispatch.fetch_each_with(outgoing, each).await;
-        match &read {
-            Err(ReadError::Clickhouse(ChError::Server { code, .. })) => {
-                (sent.refusal)(*code).map_or(read, |refusal| Err(refusal.into()))
-            }
-            _ => read,
-        }
+        let refusal = match &read {
+            Err(ReadError::Clickhouse(failure)) => refused(failure, sent.refusal),
+            _ => None,
+        };
+        refusal.map_or(read, |refusal| Err(refusal.into()))
     }
+}
+
+/// What a failure of ClickHouse means to a language: what it says of the code
+/// itself, and else that the server cannot be read now if that is what failed.
+fn refused(
+    failure: &ChError,
+    of_language: &(dyn Fn(i32) -> Option<LanguageError> + Sync),
+) -> Option<LanguageError> {
+    let own = match failure {
+        ChError::Server { code, .. } => of_language(*code),
+        _ => None,
+    };
+    let is_lost = own.is_none() && failure.is_server_failure();
+    let lost = || LanguageError::new(Code::SourceUnavailable, format!("{failure}; send it again"));
+    own.or_else(|| is_lost.then(lost))
 }
 
 /// A row of the costs: a series' labels, its points as the numbers of their
@@ -193,6 +211,68 @@ pub(crate) async fn answer_cost(
     Ok(compiled.answer(asked.most_series))
 }
 
+/// What was emitted: who has delivered what, and then the figures of the
+/// deliveries that count, unless there are none.
+pub(crate) async fn answer_carbon(
+    reading: &Reading<'_>,
+    asked: &Asked<'_>,
+) -> Result<Answer, ReadError> {
+    let form = pulsus_carbonql::query::read(asked)?;
+    let matchers = &form.selector.matchers;
+    let filters = Filters::new(matchers).map_err(|UnreadPattern { pattern, error }| {
+        let invalid = InvalidRegex {
+            pattern: &pattern,
+            refused: &error,
+        };
+        let detail = invalid.to_string();
+        ReadError::Promql(PromqlError::InvalidRegexMatcher { detail })
+    })?;
+    let tables = reading
+        .tables()
+        .carbon
+        .as_ref()
+        .ok_or_else(figures::not_built)?;
+    let asking = Asking {
+        tenant: asked.tenant,
+        tables,
+    };
+    let question = match pulsus_carbonql::query::Asked::new(asked, &form, filters, asking) {
+        Ok(question) => question,
+        // No statement is sent that would fail without the tables.
+        Err(_) if tables.are_missing => return Err(figures::not_built().into()),
+        Err(answer) => return Ok(answer),
+    };
+    let sent = |stage, statement| Sent {
+        stage,
+        statement,
+        leads: true,
+        most_rows_read: None,
+        refusal: &figures::refusal,
+    };
+    let mut sources: Vec<SourceRow> = Vec::new();
+    let deliveries = question.deliveries_found();
+    reading
+        .each(sent("carbon_deliveries", &deliveries), |row| {
+            sources.push(row);
+            Ok(0)
+        })
+        .await?;
+    let compiled = question.compiled(&sources)?;
+    let Some(kilograms) = compiled.kilograms() else {
+        return Ok(compiled.answer(None, asked.most_series)?);
+    };
+    let mut rows: Vec<FigureRow> = Vec::new();
+    reading
+        .each(sent("carbon", &kilograms), |row: FigureRow| {
+            // Each series is one point.
+            let points = u64::from(row.whole == 0);
+            rows.push(row);
+            Ok(points)
+        })
+        .await?;
+    Ok(compiled.answer(Some(rows), asked.most_series)?)
+}
+
 /// Whether `filter` lets a series with this name pass, its labels aside.
 pub(crate) fn accepts(filter: &DiscoveryFilter, name: &str) -> Result<bool, ReadError> {
     let only = filter.metric_name.as_deref();
@@ -251,6 +331,7 @@ impl MetricsEngine {
         let mut lists = Lists::default();
         let languages = self.language_tenants.languages_of(tenant);
         for (language, name, filter) in picked(filters, &languages)? {
+            let parameters = language.own(&self.sent_to_language.parameters);
             let asked = Picked {
                 name,
                 filters: &filter.matchers,
@@ -258,7 +339,7 @@ impl MetricsEngine {
                 from: window.start_ms,
                 until: window.end_ms,
                 at_most: limit,
-                parameters: &self.sent_to_language.parameters,
+                parameters: &parameters,
             };
             let list = language.pickers.list;
             let Some(read) = list(&asked, tenant.as_str(), &self.language_tables)? else {
@@ -325,10 +406,11 @@ impl MetricsEngine {
         facts: Option<&mut QueryFacts>,
     ) -> Result<(QueryResult, Annotations), ReadError> {
         let reading = Reading::new(self, explain);
+        let parameters = language.own(&self.sent_to_language.parameters);
         let asked = Asked {
             expr,
             plan: &planned.plan,
-            parameters: &self.sent_to_language.parameters,
+            parameters: &parameters,
             tenant: tenant.as_str(),
             now_ms: self.sent_to_language.now_ms,
             most_series: self.sent_to_language.most_series,
@@ -364,10 +446,11 @@ impl MetricsEngine {
 mod tests {
     use std::sync::Arc;
 
-    use pulsus_language::error::Code;
+    use pulsus_carbonql::query::render::CarbonTables;
     use pulsus_recent::promql::{PromqlStore, StoreConfig};
 
     use super::*;
+    use crate::languages::LanguageRequest;
     use crate::logql::TooBroadReason;
     use crate::logql::explain::PlanExplain;
 
@@ -527,12 +610,80 @@ mod tests {
         assert_eq!(server.requests().len(), 1);
 
         // An error of the server that means something to the language.
-        for (code, is_refusal) in [(TOO_LATE, true), (60, false)] {
+        for (code, is_refusal) in [(TOO_LATE, true), (60, false), (210, true)] {
             let server = StubServer::start(Mode::Code(code));
             let engine = engine_over(&server).await;
             let asked = three(&Reading::new(&engine, None), |_| Ok(0)).await;
-            let found = matches!(asked, Err(ReadError::Language(_)));
+            let found = match &asked {
+                Err(ReadError::Language(_)) => true,
+                Err(ReadError::Clickhouse(ChError::Server { code: own, .. })) if *own == code => {
+                    false
+                }
+                _ => panic!("{code}: {asked:?}"),
+            };
             assert_eq!(found, is_refusal, "{code}: {asked:?}");
         }
+    }
+
+    /// What a question of emissions over ten days of November is answered
+    /// when nothing may be sent.
+    async fn refused_at_once(filter: &str, are_missing: bool) -> ReadError {
+        let server = StubServer::start(Mode::Code(210));
+        let cache = LabelCache::new(stub_client(&[&server]).await, cache_config());
+        let client = stub_client(&[&server]).await;
+        let tables = LanguageTables {
+            cost: None,
+            carbon: Some(CarbonTables {
+                database: "d".to_owned(),
+                cluster: None,
+                rows: "carbon_rows".to_owned(),
+                most_series: 10,
+                are_missing,
+            }),
+        };
+        let until_ms = 1_795_132_800_000;
+        let engine = MetricsEngine::new(client, Arc::new(cache), metrics_config())
+            .with_language_tables(tables)
+            .with_language_request(LanguageRequest {
+                now_ms: until_ms + 86_400_000,
+                ..LanguageRequest::default()
+            });
+        let query = format!("sum_over_time(carbonql:emissions{{{filter}}}[10d])");
+        let expr = pulsus_promql::parse(&query).expect("it parses");
+        let params = MetricQueryParams {
+            start_ms: until_ms,
+            end_ms: until_ms,
+            step_ms: 0,
+            peer_view: None,
+        };
+        let tenant = Tenant::from_header(None, false).expect("no header is the empty tenant");
+        let asked = engine.query(&tenant, &expr, &params).await;
+        assert_eq!(server.requests(), [""; 0]);
+        asked.expect_err("it is refused")
+    }
+
+    /// The same refusal as a question that sends a statement gets.
+    #[tokio::test]
+    async fn missing_tables_are_told_when_nothing_is_read() {
+        let refused = refused_at_once("", true).await;
+        assert!(
+            matches!(&refused, ReadError::Language(found) if *found == figures::not_built()),
+            "{refused:?}"
+        );
+    }
+
+    /// The memory for a pattern is checked before it is compiled, and a
+    /// refusal quotes the pattern as it was written.
+    #[tokio::test]
+    async fn a_pattern_is_compiled_within_its_bound() {
+        // Its program is small, and what it is made from is not.
+        let pattern = format!("(?i){}", r"[\p{L}\P{L}]".repeat(400));
+        let filter = format!("provider=~{pattern:?}");
+        let refused = refused_at_once(&filter, false).await;
+        let ReadError::Promql(PromqlError::InvalidRegexMatcher { detail }) = &refused else {
+            panic!("{refused:?}");
+        };
+        let begins = format!("^(?:{pattern})$, error: expression too large: ");
+        assert!(detail.starts_with(&begins), "{detail:.100}");
     }
 }

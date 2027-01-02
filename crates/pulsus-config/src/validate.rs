@@ -501,6 +501,9 @@ pub const PROMQL_MAX_INFO_SERIES_CEILING: u64 = 100_000_000;
 /// answer is sent.
 pub const COST_MAX_SERIES_CEILING: u64 = 1_000_000;
 
+/// `reader.carbon_max_series`: as [`COST_MAX_SERIES_CEILING`].
+pub const CARBON_MAX_SERIES_CEILING: u64 = 1_000_000;
+
 /// `reader.logql_scan_budget_bytes` — the per-query byte scan budget
 /// (`max_bytes_to_read`, and the paging loop's `spent >= budget`
 /// termination). A huge budget defeats the guard before any realistic
@@ -1014,6 +1017,15 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
     positive_u64("reader.cost_max_rows_read", cfg.reader.cost_max_rows_read)?;
+    positive_u64("reader.carbon_max_series", cfg.reader.carbon_max_series)?;
+    if cfg.reader.carbon_max_series > CARBON_MAX_SERIES_CEILING {
+        return Err(ceiling_err(
+            "reader.carbon_max_series",
+            CARBON_MAX_SERIES_CEILING,
+            1,
+            "the limit of a carbon answer's series",
+        ));
+    }
     positive_u64(
         "reader.promql_max_metric_fanout",
         cfg.reader.promql_max_metric_fanout,
@@ -1718,9 +1730,9 @@ mod tests {
     fn batch_bytes_ceiling_rejects_absurd_and_accepts_the_max() {
         assert_ceiling_boundary(
             "writer.batch_bytes",
-            |c, v| {
-                c.writer.batch_bytes = ByteSize(v);
-                c.writer.ingest_queue_bytes = ByteSize(INGEST_QUEUE_BYTES_CEILING);
+            |config, bytes| {
+                config.writer.batch_bytes = ByteSize(bytes);
+                config.writer.ingest_queue_bytes = ByteSize(INGEST_QUEUE_BYTES_CEILING);
             },
             u64::MAX,
             BATCH_BYTES_CEILING,
@@ -2151,6 +2163,16 @@ mod tests {
     }
 
     #[test]
+    fn carbon_max_series_is_at_most_a_million() {
+        assert_ceiling_boundary(
+            "reader.carbon_max_series",
+            |config, series| config.reader.carbon_max_series = series,
+            u64::MAX,
+            CARBON_MAX_SERIES_CEILING,
+        );
+    }
+
+    #[test]
     fn promql_max_cache_scan_ceiling_rejects_absurd_and_accepts_the_max() {
         assert_ceiling_boundary(
             "reader.promql_max_cache_scan",
@@ -2434,20 +2456,20 @@ mod tests {
 
         type Mutator = fn(&mut Config);
         let cases: &[(&str, Mutator)] = &[
-            ("reader.tail_poll_interval", |c| {
-                c.reader.tail_poll_interval = HumanDuration(std::time::Duration::ZERO)
+            ("reader.tail_poll_interval", |config| {
+                config.reader.tail_poll_interval = HumanDuration(std::time::Duration::ZERO)
             }),
-            ("reader.tail_max_connections", |c| {
-                c.reader.tail_max_connections = 0
+            ("reader.tail_max_connections", |config| {
+                config.reader.tail_max_connections = 0
             }),
-            ("reader.tail_channel_depth", |c| {
-                c.reader.tail_channel_depth = 0
+            ("reader.tail_channel_depth", |config| {
+                config.reader.tail_channel_depth = 0
             }),
-            ("reader.tail_max_fetch_limit", |c| {
-                c.reader.tail_max_fetch_limit = 0
+            ("reader.tail_max_fetch_limit", |config| {
+                config.reader.tail_max_fetch_limit = 0
             }),
-            ("reader.tail_catchup_slice", |c| {
-                c.reader.tail_catchup_slice = HumanDuration(std::time::Duration::ZERO)
+            ("reader.tail_catchup_slice", |config| {
+                config.reader.tail_catchup_slice = HumanDuration(std::time::Duration::ZERO)
             }),
         ];
         for (field, mutate) in cases {
@@ -2468,29 +2490,29 @@ mod tests {
     fn each_profiles_read_setting_refuses_zero() {
         type Mutator = fn(&mut Config);
         let cases: &[(&str, Mutator)] = &[
-            ("reader.profiles_max_query_length", |c| {
-                c.reader.profiles_max_query_length = HumanDuration(std::time::Duration::ZERO)
+            ("reader.profiles_max_query_length", |config| {
+                config.reader.profiles_max_query_length = HumanDuration(std::time::Duration::ZERO)
             }),
-            ("reader.profiles_max_query_lookback", |c| {
-                c.reader.profiles_max_query_lookback = HumanDuration(std::time::Duration::ZERO)
+            ("reader.profiles_max_query_lookback", |config| {
+                config.reader.profiles_max_query_lookback = HumanDuration(std::time::Duration::ZERO)
             }),
-            ("reader.profiles_scan_budget_rows", |c| {
-                c.reader.profiles_scan_budget_rows = 0
+            ("reader.profiles_scan_budget_rows", |config| {
+                config.reader.profiles_scan_budget_rows = 0
             }),
-            ("reader.profiles_max_tree_nodes", |c| {
-                c.reader.profiles_max_tree_nodes = 0
+            ("reader.profiles_max_tree_nodes", |config| {
+                config.reader.profiles_max_tree_nodes = 0
             }),
-            ("reader.profiles_max_result_bytes", |c| {
-                c.reader.profiles_max_result_bytes = 0
+            ("reader.profiles_max_result_bytes", |config| {
+                config.reader.profiles_max_result_bytes = 0
             }),
-            ("reader.profiles_query_memory_bytes", |c| {
-                c.reader.profiles_query_memory_bytes = 0
+            ("reader.profiles_query_memory_bytes", |config| {
+                config.reader.profiles_query_memory_bytes = 0
             }),
-            ("reader.profiles_max_nodes_default", |c| {
-                c.reader.profiles_max_nodes_default = 0
+            ("reader.profiles_max_nodes_default", |config| {
+                config.reader.profiles_max_nodes_default = 0
             }),
-            ("reader.profiles_max_nodes_max", |c| {
-                c.reader.profiles_max_nodes_max = 0
+            ("reader.profiles_max_nodes_max", |config| {
+                config.reader.profiles_max_nodes_max = 0
             }),
         ];
         for (field, mutate) in cases {
