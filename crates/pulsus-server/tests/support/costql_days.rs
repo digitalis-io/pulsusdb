@@ -107,6 +107,27 @@ pub struct Charge {
     pub resource: Option<&'static str>,
     /// Its account and its bill, where they are not the delivery's.
     pub on: Option<(&'static str, Invoice)>,
+    pub described: Described,
+}
+
+/// What else a line says.
+#[derive(Clone, Copy, Debug)]
+pub struct Described {
+    /// What was billed, where it is not the amount.
+    pub billed: Option<i64>,
+    /// The ID and the name.
+    pub sub_account: Option<(&'static str, &'static str)>,
+    pub resource_name: Option<&'static str>,
+    pub tags: Option<&'static str>,
+}
+
+impl Described {
+    pub const NOTHING: Described = Described {
+        billed: None,
+        sub_account: None,
+        resource_name: None,
+        tags: None,
+    };
 }
 
 /// One that costs the same at every price.
@@ -118,6 +139,7 @@ pub const fn charge(start: i64, amount: i64) -> Charge {
         contracted: Some(amount),
         resource: None,
         on: None,
+        described: Described::NOTHING,
     }
 }
 
@@ -195,6 +217,14 @@ pub struct Books {
     pub deliveries: Vec<Delivery>,
 }
 
+/// A text, or none, in SQL.
+fn literal(text: Option<&str>) -> String {
+    match text {
+        Some(text) => format!("'{}'", text.replace('\\', r"\\").replace('\'', r"\'")),
+        None => "NULL".to_owned(),
+    }
+}
+
 fn texts(values: &[String]) -> String {
     let quoted: Vec<String> = values.iter().map(|value| format!("'{value}'")).collect();
     format!("[{}]", quoted.join(","))
@@ -268,21 +298,24 @@ impl Books {
             let to = &mut lines[epoch as usize % clients.len()];
             to.extend((1..).zip(&delivery.charges).map(|(ordinal, charge)| {
                 let (account, Invoice(_, billed_from, billed_until)) = bill_of(charge);
-                let resource = match charge.resource {
-                    Some(resource) => format!("'{resource}'"),
-                    None => "NULL".to_owned(),
-                };
+                let described = charge.described;
+                let (sub_account, its_name) = described.sub_account.unzip();
                 format!(
                     "('{tenant}','{}','{}',{ordinal},'{provider}','{account}','Compute Engine',\
-                     '{currency}',{},{},{},{},{},{},{billed_from},{billed_until},{resource})",
+                     '{currency}',{},{},{},{},{},{},{billed_from},{billed_until},{},{},{},{},{})",
                     source.source_id,
                     batch(epoch),
-                    amount(Some(charge.amount)),
+                    amount(described.billed.or(Some(charge.amount))),
                     amount(Some(charge.amount)),
                     amount(charge.list),
                     amount(charge.contracted),
                     charge.start,
                     charge.start + HOUR,
+                    literal(charge.resource),
+                    literal(sub_account),
+                    literal(its_name),
+                    literal(described.resource_name),
+                    literal(described.tags),
                 )
             }));
 
@@ -361,7 +394,7 @@ impl Books {
                      batch_id, row_ordinal, ServiceProviderName, BillingAccountId, ServiceName, \
                      BillingCurrency, BilledCost, EffectiveCost, ListCost, ContractedCost, \
                      ChargePeriodStart, ChargePeriodEnd, BillingPeriodStart, BillingPeriodEnd, \
-                     ResourceId) VALUES {}",
+                     ResourceId, SubAccountId, SubAccountName, ResourceName, Tags) VALUES {}",
                     some.join(",")
                 );
                 run(client, &sql).await;

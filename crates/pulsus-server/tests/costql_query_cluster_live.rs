@@ -15,6 +15,8 @@ mod costql_cluster;
 mod costql_days;
 #[path = "support/costql_query.rs"]
 mod costql_query;
+#[path = "support/costql_tags.rs"]
+mod costql_tags;
 #[path = "support/costql_whole_bills.rs"]
 mod costql_whole_bills;
 
@@ -31,6 +33,7 @@ use costql_query::{
     DECEMBER, FIRST_QUERY, Ledger, NOVEMBER, OF_BOTH, Times, batch, body, get, path, questions,
     rows_read, said_of,
 };
+use costql_tags::{TENANTS, by_name, by_owner, by_team, november};
 use costql_whole_bills::{
     asked_of_november, asked_of_revised, correction, revised, strays, without_december,
 };
@@ -369,5 +372,74 @@ async fn every_server_gives_the_same_bills() {
     }
     for node in [&cluster.node_a, &cluster.node_c] {
         cluster.copying("cost_publications", node, "START").await;
+    }
+}
+
+/// T12. The tokens of every server, and a tenant whose secret one server of
+/// three lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_server_gives_the_same_tokens() {
+    if !pulsus_testkit::live_clickhouse_enabled() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live two-shard cluster");
+        return;
+    }
+    const SECRETS: &str = "masking_secrets";
+    let port_a: u16 = 31_646;
+    let port_b: u16 = 31_647;
+    let port_c: u16 = 31_648;
+    let cluster = Cluster::fresh(pulsus_testkit::test_db("pulsus_costql_query_tags_c_it")).await;
+    let database = &cluster.database;
+    let clients = [&cluster.node_a.client, &cluster.node_b.client];
+    for tenant in &TENANTS[..2] {
+        tenant.store_secret(database, clients[0]).await;
+        november()
+            .store(database, &clients, tenant.name, tenant.factor)
+            .await;
+    }
+    copied(&cluster, LINES, &cluster.node_c).await;
+    for node in cluster.nodes() {
+        for table in [
+            "cost_sources",
+            "cost_manifests",
+            "cost_publications",
+            SECRETS,
+        ] {
+            copied(&cluster, table, node).await;
+        }
+    }
+    let servers = [
+        spawn(&cluster, port_a, &cluster.node_a, &[]),
+        spawn(&cluster, port_b, &cluster.node_b, &[]),
+        spawn(&cluster, port_c, &cluster.node_c, &[]),
+    ];
+    for asked in [by_team(), by_owner(), by_name()] {
+        for (i, server) in servers.iter().enumerate() {
+            for tenant in &TENANTS[..2] {
+                let reply = get(server.port, tenant.name, &path(&asked.query, asked.times));
+                let expected = (200, asked.answer(tenant, true));
+                let ctx = format!("{}, {}, server {i}", asked.query, tenant.name);
+                assert_eq!((reply.status, reply.body), expected, "{ctx}");
+            }
+        }
+    }
+
+    cluster.copying(SECRETS, &cluster.node_c, "STOP").await;
+    let registration = costql::source("gcp-main", 24);
+    let refused = servers[0].register("t5", &registration);
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    for node in cluster.nodes() {
+        let sources = format!(
+            "SELECT toString(count()) AS s FROM {database}.cost_sources WHERE tenant_id = 't5'"
+        );
+        assert_eq!(texts(&node.client, &sources).await, ["0"]);
+    }
+    cluster.copying(SECRETS, &cluster.node_c, "START").await;
+    let accepted = servers[0].register("t5", &registration);
+    assert_eq!(accepted.status, 201, "{}", accepted.body);
+    for node in cluster.nodes() {
+        let secrets = format!(
+            "SELECT toString(length(secret)) AS s FROM {database}.{SECRETS} WHERE tenant_id = 't5'"
+        );
+        assert_eq!(texts(&node.client, &secrets).await, ["64"]);
     }
 }

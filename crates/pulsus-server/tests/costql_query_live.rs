@@ -17,6 +17,8 @@ mod costql_days;
 mod costql_query;
 #[path = "support/costql_single.rs"]
 mod costql_single;
+#[path = "support/costql_tags.rs"]
+mod costql_tags;
 #[path = "support/costql_whole_bills.rs"]
 mod costql_whole_bills;
 #[path = "support/live_db.rs"]
@@ -44,6 +46,10 @@ use costql_query::{
     result_of, rows_read, said_of,
 };
 use costql_single::{clickhouse_address, client, spawn, spawn_at};
+use costql_tags::{
+    TENANTS, by_name, by_owner, filters_on_owners, kinds, november, questions as questions_of_tags,
+    questions_of_kinds,
+};
 use costql_whole_bills::{
     asked_of_november, asked_of_revised, correction, revised, strays, without_december,
 };
@@ -220,10 +226,13 @@ async fn limits_and_refusals() {
             400,
             "bad_data",
             "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
-             billing_account, sub_account, region, service_category, cloud_service, \
+             billing_account, sub_account, sub_account_name, region, service_category, \
+             cloud_service, \
              charge_category, resource_id, zone, resource_type, charge_class, \
              service_subcategory, host_provider, invoice_issuer, sku_id, sku_price_id, \
              commitment_discount_id, commitment_discount_status, commitment_discount_type, \
+             tag:<key>, tag_type:<key>, tag_state:<key>, focus:BillingAccountName, \
+             focus:ResourceName, focus:CommitmentDiscountName, focus:ChargeDescription, \
              currency, billing_currency, cost_basis, cost_origin, cost_kind",
         ),
         (
@@ -2460,4 +2469,191 @@ async fn from_the_file_to_the_bill() {
         assert_eq!(amounts(&shown, &[]), [], "{tenant}");
         assert_eq!(shown["cost"]["bills"], json!([]), "{tenant}");
     }
+}
+
+// --- Tags and names ---
+
+/// What `tenant` is answered on `path`. Who has no name sends none.
+fn get_of(port: u16, tenant: &str, path: &str) -> Reply {
+    let named = [("x-scope-orgid", tenant)];
+    let headers = if tenant.is_empty() { &[][..] } else { &named };
+    get_with(port, headers, path)
+}
+
+/// T10.
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_by_tag() {
+    skip_unless_live!();
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_tags_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    for tenant in &TENANTS {
+        tenant.store_secret(database.name(), &client).await;
+        november()
+            .store(database.name(), &[&client], tenant.name, tenant.factor)
+            .await;
+    }
+    let server = spawn(31_640, &database);
+    let mut requests = Vec::new();
+    for asked in questions_of_tags() {
+        let path = path(&asked.query, asked.times);
+        let statements = if asked.query.contains("costql:invoice") {
+            3
+        } else {
+            2
+        };
+        for tenant in &TENANTS {
+            let reply = get_of(server.port, tenant.name, &path);
+            let expected = (200, asked.answer(tenant, true));
+            let ctx = format!("{}, {:?}", asked.query, tenant.name);
+            assert_eq!((reply.status, reply.body), expected, "{ctx}");
+            requests.push((reply.query_id, statements));
+        }
+    }
+    let first = path(FIRST_QUERY, FIRST);
+    requests.push((get(server.port, "t1", &first).query_id, 2));
+    assert_statements(&client, &requests).await;
+
+    // Whose addresses are shown.
+    let server_of_t1 = [("PULSUS_SHOW_PERSONAL_DATA", "t1")];
+    let server_of_all = [("PULSUS_SHOW_PERSONAL_DATA", "*")];
+    let server_of_t1 = spawn_with(31_642, &database, &server_of_t1);
+    let server_of_all = spawn_with(31_643, &database, &server_of_all);
+    for (port, shown) in [
+        (server.port, &[][..]),
+        (server_of_t1.port, &["t1"]),
+        (server_of_all.port, &["t1", "t2", ""]),
+    ] {
+        for tenant in &TENANTS {
+            let is_masked = !shown.contains(&tenant.name);
+            let of_owners = filters_on_owners(tenant, is_masked);
+            for asked in [by_owner(), by_name()].into_iter().chain(of_owners) {
+                let reply = get_of(port, tenant.name, &path(&asked.query, asked.times));
+                let expected = (200, asked.answer(tenant, is_masked));
+                let ctx = format!("{}, {:?}, {shown:?}", asked.query, tenant.name);
+                assert_eq!((reply.status, reply.body), expected, "{ctx}");
+            }
+        }
+    }
+
+    // Every kind of value, for the same tenants in a database of its own.
+    let other = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_kinds_it")).await;
+    let other = other.with_cost_tables().await;
+    for tenant in &TENANTS {
+        tenant.store_secret(other.name(), &client).await;
+        kinds()
+            .store(other.name(), &[&client], tenant.name, tenant.factor)
+            .await;
+    }
+    let server = spawn(31_645, &other);
+    for asked in questions_of_kinds() {
+        for tenant in &TENANTS {
+            let reply = get_of(server.port, tenant.name, &path(&asked.query, asked.times));
+            let expected = (200, asked.answer(tenant, true));
+            let ctx = format!("{}, {:?}", asked.query, tenant.name);
+            assert_eq!((reply.status, reply.body), expected, "{ctx}");
+        }
+    }
+}
+
+/// T11.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_for_each_tenant() {
+    skip_unless_live!();
+    let port: u16 = 31_644;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_secret_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    let server = spawn(port, &database);
+    let register = |tenant: &str, body: &str| {
+        let named = [("x-scope-orgid", tenant)];
+        let headers = if tenant.is_empty() { &[][..] } else { &named };
+        call(port, "POST", costql::SOURCES, headers, body).status
+    };
+    let secrets = format!(
+        "SELECT concat(tenant_id, ' ', secret) AS s FROM {database}.masking_secrets \
+         ORDER BY tenant_id"
+    );
+
+    for body in ["first", "second"].map(|source_id| costql::source(source_id, 24)) {
+        for status in [201, 200] {
+            assert_eq!(register("t1", &body), status, "{body}");
+        }
+    }
+    // Six first sources of a tenant at the same moment.
+    for tenant in ["t2", ""] {
+        let sources = ["a", "b", "c", "d", "e", "f"].map(|source_id| costql::source(source_id, 24));
+        for status in [201, 200] {
+            let statuses = std::thread::scope(|scope| {
+                let register = &register;
+                let sent = sources
+                    .each_ref()
+                    .map(|body| scope.spawn(move || register(tenant, body)));
+                sent.map(|sent| sent.join().expect("an answer"))
+            });
+            assert_eq!(statuses, [status; 6], "{tenant:?}");
+        }
+    }
+    let held = texts(&client, &secrets).await;
+    let parted: Vec<(&str, &str)> = held
+        .iter()
+        .map(|row| row.split_once(' ').expect("two values"))
+        .collect();
+    let tenants: Vec<&str> = parted.iter().map(|(tenant, _)| *tenant).collect();
+    assert_eq!(tenants, ["", "t1", "t2"]);
+    for (_, secret) in &parted {
+        let is_hex = secret.bytes().all(|byte| byte.is_ascii_hexdigit());
+        assert!(secret.len() == 64 && is_hex, "{}", secret.len());
+    }
+    let different: std::collections::BTreeSet<&str> =
+        parted.iter().map(|(_, secret)| *secret).collect();
+    assert_eq!(different.len(), 3);
+
+    // Bills of sources that were registered over HTTP.
+    let bills = november();
+    for source in &bills.sources {
+        assert_eq!(register("t1", &source.registration()), 201);
+        let (version, manifest) = &source.manifests[0];
+        let reply = server.put_manifest("t1", &source.source_id, *version, &manifest.to_string());
+        assert_eq!(reply.status, 201, "{}", reply.body);
+    }
+    bills
+        .store_deliveries(database.name(), &[&client], "t1", 1, 1)
+        .await;
+    assert_eq!(texts(&client, &secrets).await, held, "a secret stays");
+    let token = format!(
+        "SELECT concat('[masked:', substring(hex(SHA256(concat(secret, 'dan@example.com'))), 1, \
+         16), ']') AS s FROM {database}.masking_secrets WHERE tenant_id = 't1'"
+    );
+    let token = texts(&client, &token).await.concat();
+    let asked = path(&by_owner().query, FIRST);
+    let reply = get(port, "t1", &asked);
+    let owners = amounts(&shown(&reply), &["tag:owner"]);
+    assert!(owners.contains(&(token, "180.00".to_owned())), "{owners:?}");
+
+    // The secret is in no answer.
+    let headers = [("x-scope-orgid", "t1"), ("x-pulsus-explain", "1")];
+    let explained = get_with(port, &headers, &asked);
+    assert_eq!(explained.status, 200);
+    assert!(explained.body.contains("masking_secrets"));
+    for (_, secret) in &parted[1..] {
+        assert!(!explained.body.contains(secret), "the secret of a tenant");
+    }
+
+    // A tenant whose secret is gone.
+    let gone = format!(
+        "ALTER TABLE {database}.masking_secrets DELETE WHERE tenant_id = 't1' \
+         SETTINGS mutations_sync = 2"
+    );
+    run(&client, &gone).await;
+    let refused = get(port, "t1", &asked);
+    let not_readable = "SOURCE_UNAVAILABLE: the masking secret cannot be read now; send it again";
+    assert_refused(&refused, 503, "unavailable", not_readable);
+    let by_provider = path(FIRST_QUERY, FIRST);
+    let reply = get(port, "t1", &by_provider);
+    let expected = [("AWS", "30.50"), ("Google Cloud", "385.00")];
+    let expected = expected.map(|(provider, amount)| (provider.to_owned(), amount.to_owned()));
+    let mut provided = amounts(&shown(&reply), &["provider"]);
+    provided.sort();
+    assert_eq!(provided, expected);
 }
