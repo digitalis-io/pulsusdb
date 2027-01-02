@@ -50,7 +50,19 @@ impl Dates {
     }
 }
 
-/// How many lines of a bill the servers of one shard hold, and their dates.
+/// A billing account, and the start and the end of a billing period, in Unix
+/// seconds.
+pub type NamedBill = (String, u32, u32);
+
+/// What a delivery's lines say: their dates, and the bills that they are on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extent {
+    pub dates: Dates,
+    /// Each once, in order.
+    pub bills: Vec<NamedBill>,
+}
+
+/// How many lines of a bill the servers of one shard hold, and what they say.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct LinesHeld {
     pub shard: String,
@@ -61,6 +73,7 @@ pub struct LinesHeld {
     pub charged_until: u32,
     pub billed_from: u32,
     pub billed_until: u32,
+    pub bills: Vec<NamedBill>,
 }
 
 impl LinesHeld {
@@ -75,7 +88,7 @@ impl LinesHeld {
 }
 
 impl LinesOfShard for LinesHeld {
-    type Extent = Dates;
+    type Extent = Extent;
 
     fn fewest(&self) -> u64 {
         self.fewest
@@ -85,9 +98,12 @@ impl LinesOfShard for LinesHeld {
         self.most
     }
 
-    fn extent(shards: &[LinesHeld]) -> Dates {
+    fn extent(shards: &[LinesHeld]) -> Extent {
         let dates = shards.iter().map(LinesHeld::dates);
-        dates.fold(Dates::NONE, Dates::widened)
+        Extent {
+            dates: dates.fold(Dates::NONE, Dates::widened),
+            bills: Vec::new(),
+        }
     }
 }
 
@@ -121,6 +137,8 @@ pub struct PublicationRow {
     pub day_ended: u32,
     pub known_until: u32,
     pub caught_up: u8,
+    /// Those of its own lines ([`Extent::bills`]).
+    pub bills: Vec<NamedBill>,
     /// When the import was created, in Unix milliseconds.
     pub arrived_at: i64,
     /// Unix milliseconds; never before that of an earlier epoch.
@@ -256,7 +274,7 @@ pub(crate) fn row(
 ) -> PublicationRow {
     let delivery = bill.delivery;
     let before = earlier.iter().map(|publication| publication.dates);
-    let dates = before.fold(*bill.extent, Dates::widened);
+    let dates = before.fold(bill.extent.dates, Dates::widened);
     let says = says(bill, source, dates).unwrap_or_default();
     PublicationRow {
         tenant_id: bill.tenant.to_owned(),
@@ -280,6 +298,7 @@ pub(crate) fn row(
         day_ended: says.day_ended,
         known_until: says.known_until,
         caught_up: u8::from(says.caught_up),
+        bills: Vec::new(),
         arrived_at: bill.created_at,
         published_at: epoch.published_at,
         claim_id: epoch.claim_id,
@@ -394,6 +413,17 @@ mod tests {
         dates([NOVEMBER + 14 * DAY, DECEMBER], [NOVEMBER, DECEMBER])
     }
 
+    /// The extent of lines with these dates, all on account A's one bill.
+    fn on_a(dates: Dates) -> Extent {
+        let bills = dates.bills().into_iter();
+        Extent {
+            dates,
+            bills: bills
+                .map(|(from, until)| ("A".to_owned(), from, until))
+                .collect(),
+        }
+    }
+
     /// The row that `next` would claim.
     fn claimed(found: Next<CostQl>) -> PublicationRow {
         match found {
@@ -434,7 +464,7 @@ mod tests {
             parts: &'a [HeldPart],
         }
         impl<'a> Same<'a> {
-            fn with(&self, extent: &'a Dates) -> Ready<'a, CostQl> {
+            fn with(&self, extent: &'a Extent) -> Ready<'a, CostQl> {
                 Ready {
                     tenant: "t1",
                     source_id: "gcp-main",
@@ -454,7 +484,7 @@ mod tests {
         };
         let eleven = NewestEpoch::confirmed(11, NOW - 1);
         let next_to = |scope: &[Publication], dates: Dates| {
-            next(&eleven, scope, &at_first, &same.with(&dates), NOW, 77)
+            next(&eleven, scope, &at_first, &same.with(&on_a(dates)), NOW, 77)
         };
 
         let row = claimed(next_to(&[], of_november()));
@@ -482,6 +512,7 @@ mod tests {
                 day_ended: 0,
                 known_until: 0,
                 caught_up: 0,
+                bills: vec![("A".to_owned(), NOVEMBER, DECEMBER)],
                 arrived_at: 1_794_819_000_000,
                 published_at: NOW,
                 claim_id: 77,
@@ -494,13 +525,20 @@ mod tests {
             &none,
             &[],
             &at_first,
-            &same.with(&of_november()),
+            &same.with(&on_a(of_november())),
             NOW,
             77,
         ));
         assert_eq!((first.epoch, first.published_at), (1, NOW));
         let ahead = NewestEpoch::confirmed(11, NOW + 5);
-        let after = next(&ahead, &[], &at_first, &same.with(&of_november()), NOW, 77);
+        let after = next(
+            &ahead,
+            &[],
+            &at_first,
+            &same.with(&on_a(of_november())),
+            NOW,
+            77,
+        );
         assert_eq!(claimed(after).published_at, NOW + 5);
 
         // Its own publication, the newest of the scope and not.
@@ -522,7 +560,7 @@ mod tests {
                 &eleven,
                 &[],
                 &at_second,
-                &same.with(&of_november()),
+                &same.with(&on_a(of_november())),
                 NOW,
                 77
             ),
@@ -541,6 +579,14 @@ mod tests {
             let scope = [publication(11, ACTIVE, &[1, 5], before)];
             held(claimed(next_to(&scope, own)))
         };
+        // Of the earlier bill nothing is named.
+        let scope = [publication(11, ACTIVE, &[1, 5], of_november())];
+        for (own, bills) in [
+            (first_days, vec![("A".to_owned(), DECEMBER, JANUARY)]),
+            (Dates::NONE, Vec::new()),
+        ] {
+            assert_eq!(claimed(next_to(&scope, own)).bills, bills);
+        }
         let both = after(of_november(), first_days);
         let expected = dates(
             [NOVEMBER + 14 * DAY, DECEMBER + 3 * DAY],
@@ -609,7 +655,7 @@ mod tests {
                 delivery: &delivery,
                 registered: &[],
                 parts: &[],
-                extent: &own,
+                extent: &on_a(own),
             };
             let before = before
                 .iter()
@@ -672,6 +718,7 @@ mod tests {
             charged_until: dates.charged_until,
             billed_from: dates.billed_from,
             billed_until: dates.billed_until,
+            bills: on_a(dates).bills,
         };
         let on = |counts: &[[u64; 2]]| -> Vec<LinesHeld> {
             let counts = ["1", "2"].into_iter().zip(counts);
@@ -690,14 +737,24 @@ mod tests {
             let found = ready(&on(counts), row_count);
             assert_eq!(found.is_some(), is_ready, "{counts:?} of {row_count}");
         }
-        assert_eq!(ready::<LinesHeld>(&[], 0), Some(Dates::NONE));
+        assert_eq!(ready::<LinesHeld>(&[], 0), Some(on_a(Dates::NONE)));
 
         let without = shard("1", [0, 0], Dates::NONE);
         let with = shard("2", [3, 3], of_november());
-        assert_eq!(ready(&[without, with], 3), Some(of_november()));
+        assert_eq!(ready(&[without, with], 3), Some(on_a(of_november())));
         let later = dates([DECEMBER, DECEMBER + DAY], [DECEMBER, JANUARY]);
         let on_both = [shard("1", [1, 1], later), shard("2", [2, 2], of_november())];
         let expected = dates([NOVEMBER + 14 * DAY, DECEMBER + DAY], [NOVEMBER, JANUARY]);
-        assert_eq!(ready(&on_both, 3), Some(expected));
+        let found = ready(&on_both, 3).expect("every line is there");
+        assert_eq!(found.dates, expected);
+        // Those of all shards, each once.
+        let november = ("A".to_owned(), NOVEMBER, DECEMBER);
+        let december = ("A".to_owned(), DECEMBER, JANUARY);
+        assert_eq!(found.bills, [november.clone(), december]);
+        let twice = [
+            shard("1", [1, 1], of_november()),
+            shard("2", [2, 2], of_november()),
+        ];
+        assert_eq!(ready(&twice, 3).expect("the same").bills, [november]);
     }
 }

@@ -101,7 +101,7 @@ mod tests {
                     "bad_data",
                     "UNKNOWN_COST_NAME: costql:a is not a cost name; this server has \
                      costql:billed, costql:effective, costql:list, \
-                     costql:contracted",
+                     costql:contracted, costql:invoice",
                 ),
             ),
             (

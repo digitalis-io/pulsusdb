@@ -3,9 +3,10 @@
 use pulsus_model::MatchOp;
 
 use super::Asking;
+use super::bills::Picked;
 use super::question::Question;
 use super::registry::{CostName, Label, Source, telling};
-use crate::catalogue::{DateBasis, Span, published_batches, sources_reported};
+use crate::catalogue::{DateBasis, Span, bills_reported, published_batches, sources_reported};
 use crate::coverage::{Levels, Side, Tells};
 use crate::focus::Dataset;
 
@@ -117,6 +118,37 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
             .chain(named([most]))
             .chain(values_sent(question, |_, _| true))
             .collect(),
+    }
+}
+
+/// The bills that meet the range of a question, in the publications up to
+/// `epoch`.
+pub fn bills(question: &Question, asking: &Asking<'_>, epoch: u64) -> Statement {
+    let (from, until) = question.grid.span();
+    let span = Span {
+        tenant: asking.tenant,
+        dataset: Dataset::CostAndUsage.name(),
+        from,
+        until,
+        epoch,
+    };
+    let statement = bills_reported(&asking.tables.catalogue(), &span);
+    Statement {
+        sql: statement.sql,
+        parameters: named(statement.parameters).collect(),
+    }
+}
+
+/// The sums of whole bills.
+pub fn bill_points(
+    _question: &Question,
+    _asking: &Asking<'_>,
+    _epoch: u64,
+    _picked: &Picked,
+) -> Statement {
+    Statement {
+        sql: String::new(),
+        parameters: Vec::new(),
     }
 }
 
@@ -246,8 +278,10 @@ mod tests {
     use super::*;
     use crate::coverage::ReportedRow;
     use crate::coverage::testing::{complete, day, four_sources};
-    use crate::query::testing::{DAY, DECEMBER, Times, as_they_came, asking, planned, single};
-    use crate::query::{Asked, BillTables, compile};
+    use crate::query::testing::{
+        DAY, DECEMBER, Times, as_they_came, asking, planned, single, their_bills, two_sources,
+    };
+    use crate::query::{Asked, BillTables, Next, compile};
 
     const PLANNED: &str = include_str!("../../tests/files/cost_points.sql");
     const REPORTED: &str = include_str!("../../tests/files/statements.sql");
@@ -259,8 +293,10 @@ mod tests {
 
     /// The second statement.
     fn costs(query: &str, times: Times, tables: &BillTables, rows: &[ReportedRow]) -> Statement {
-        let compiled = asked(query, times, tables).compiled(rows);
-        let compiled = compiled.expect("it reads");
+        let Ok(Next::Ready(compiled)) = asked(query, times, tables).after_sources(rows.to_vec())
+        else {
+            panic!("it is not for whole bills");
+        };
         compiled.statement().expect("there is one").clone()
     }
 
@@ -572,5 +608,107 @@ mod tests {
         );
         let by_account = at_noon(" by (billing_account)", &rows[1..]);
         assert!(limits_of(&by_account).contains(&("until_keys_0", r"['o\'x\\']")));
+    }
+
+    /// The third statement of a query for whole bills, from 1 October to
+    /// 10 December, 12:00.
+    fn of_bills(query: &str, tables: &BillTables) -> Statement {
+        let noon = Times::instant(DECEMBER + 9 * DAY + DAY / 2);
+        let question = match asked(query, noon, tables).after_sources(two_sources()) {
+            Ok(Next::Bills(question)) => question,
+            other => panic!("{other:?}"),
+        };
+        let compiled = question.compiled(their_bills()).expect("it reads");
+        compiled.statement().expect("there is one").clone()
+    }
+
+    /// T4: whole bills.
+    #[test]
+    fn the_text_about_whole_bills() {
+        let planned = include_str!("../../tests/files/bill_points.sql").trim_end();
+        let by_month = "sum by (billing_month) (sum_over_time(costql:invoice[1692h]))";
+        let statement = of_bills(by_month, &single());
+        assert_eq!(statement.sql, planned);
+        let parameters = [
+            ("tenant", "t1"),
+            ("dataset", "CostAndUsage"),
+            ("epoch", "12"),
+            ("from", "2026-10-01 00:00:00"),
+            ("until", "2027-01-01 08:00:00"),
+            (
+                "periods",
+                "[(1790812800,1793491200),(1790838000,1793516400),(1793491200,1796083200),\
+                 (1793516400,1796112000),(1796083200,1798761600),(1796112000,1798790400)]",
+            ),
+            (
+                "months",
+                "['2026-10','2026-10','2026-11','2026-11','2026-12','2026-12']",
+            ),
+            ("series_limit", "10001"),
+        ];
+        assert_eq!(texts(&statement.parameters), parameters);
+
+        assert_eq!(
+            of_bills(by_month, &cluster()).sql,
+            planned
+                .replace(
+                    "pulsus.focus_rows_CostAndUsage",
+                    "pulsus.focus_rows_CostAndUsage_dist"
+                )
+                .replace(
+                    "pulsus.cost_publications",
+                    "clusterAllReplicas('prod', pulsus.cost_publications)"
+                )
+        );
+
+        // A filter, and no month.
+        let filtered = r#"sum(sum_over_time(costql:invoice{region="a"}[1692h]))"#;
+        let filtered = of_bills(filtered, &single());
+        let month = planned.find(", transform(").expect("the month");
+        let after = planned.find("] AS labels").expect("the labels");
+        let end = "\n      GROUP BY labels)";
+        let line = "\n        AND ifNull(RegionId, '') = {match_0:String}";
+        assert_eq!(
+            filtered.sql,
+            [&planned[..month], &planned[after..]]
+                .concat()
+                .replace(end, &format!("{line}{end}"))
+        );
+        let sent = texts(&filtered.parameters);
+        let names: Vec<&str> = sent.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names[5..],
+            ["periods", "series_limit", "match_0"],
+            "{sent:?}"
+        );
+    }
+
+    /// T4: which bills there are.
+    #[test]
+    fn the_text_about_the_bills() {
+        let query = "sum(sum_over_time(costql:invoice{region=\"a\"}[30d]))";
+        let asked = asked(query, Times::instant(DECEMBER), &single());
+        let Ok(Next::Bills(question)) = asked.after_sources(two_sources()) else {
+            panic!("it is for whole bills");
+        };
+        let statement = question.statement();
+        let reported = REPORTED.split("-- stmt: bills_reported\n").nth(1);
+        let reported = reported.and_then(|rest| rest.split("\n\n-- stmt: ").next());
+        let reported = reported.expect("the file has it");
+        let here = reported.replace(
+            "{all_servers:cost_publications}",
+            "pulsus.cost_publications",
+        );
+        assert_eq!(statement.sql, here);
+        assert_eq!(
+            texts(&statement.parameters),
+            [
+                ("tenant", "t1"),
+                ("dataset", "CostAndUsage"),
+                ("epoch", "12"),
+                ("from", "2026-11-01 00:00:00"),
+                ("until", "2026-12-01 00:00:00"),
+            ]
+        );
     }
 }

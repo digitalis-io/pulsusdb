@@ -179,6 +179,15 @@ pub fn published_batches(tables: &CatalogueTables, basis: DateBasis, span: &Span
     }
 }
 
+/// The bills that meet `span`, by source, account and beginning.
+pub fn bills_reported(tables: &CatalogueTables, span: &Span<'_>) -> Statement {
+    Statement {
+        tables: tables.table(publications::TABLE),
+        sql: String::new(),
+        parameters: span.parameters(),
+    }
+}
+
 const BILLED: &str = "\
 SELECT BillingCurrency, sum(BilledCost) AS billed, count() AS line_count
 FROM {lines}
@@ -371,6 +380,7 @@ mod tests {
             charged_until: 2,
             billed_from: 3,
             billed_until: 4,
+            bills: Vec::new(),
             reported_account: "A".to_owned(),
             day_begun: 5,
             day_ended: 6,
@@ -561,12 +571,12 @@ mod tests {
                     published_batches(&tables, DateBasis::Charges, &span),
                     of_span.to_vec(),
                 ),
-                ("billed", billed(&tables, lines, &span), of_span.to_vec()),
                 (
-                    "invoiced",
-                    invoiced(&tables, lines, &span),
+                    "bills_reported",
+                    bills_reported(&tables, &span),
                     of_span.to_vec(),
                 ),
+                ("billed", billed(&tables, lines, &span), of_span.to_vec()),
             ];
             assert_eq!(
                 built.iter().map(|(name, ..)| *name).collect::<Vec<_>>(),

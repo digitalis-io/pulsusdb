@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Serialize, Serializer};
 
+use super::bills::Picked;
 use super::grid::{Grid, Reason, Window};
 use super::registry::CostName;
 use crate::catalogue::date_time;
@@ -106,6 +107,7 @@ pub struct Notes {
     /// JSON: what the response's member holds.
     pub facts: String,
     pub warnings: Vec<String>,
+    pub infos: Vec<String>,
 }
 
 /// `all`: the limits of all figures together; `None` when no source in scope
@@ -157,6 +159,16 @@ pub fn notes(
     Notes {
         facts: serde_json::to_string(&facts).unwrap_or_default(),
         warnings,
+        infos: Vec::new(),
+    }
+}
+
+/// What an answer says of the whole bills that it is made of.
+pub fn of_bills(_sources: &[Source], _picked: &Picked) -> Notes {
+    Notes {
+        facts: "{}".to_owned(),
+        warnings: Vec::new(),
+        infos: Vec::new(),
     }
 }
 
@@ -355,9 +367,13 @@ fn lacking(amount: &CostName, unknown: &[Unknown<'_>]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::coverage::ReportedRow;
-    use crate::coverage::testing::{complete, day, four_sources};
+    use crate::coverage::testing::{complete, day, four_sources, source};
+    use crate::query::bills::{BillRow, Range};
     use crate::query::registry::NAMES;
-    use crate::query::testing::{DAY, DECEMBER, Times, planned};
+    use crate::query::testing::{
+        DAY, DECEMBER, OCTOBER, OF_GOOGLE, OF_MONTHS, Times, bill, planned, their_bills,
+        two_sources,
+    };
 
     fn read(rows: &[ReportedRow]) -> Vec<Source> {
         let sources = rows.iter().map(|row| Source::of(row).expect("it reads"));
@@ -605,5 +621,187 @@ mod tests {
             {"labels": {}, "t": 1_796_299_200, "reason": "not_yet_reported"}
         ]);
         assert_eq!(facts["unknown"], unknown);
+    }
+
+    /// 10 December, 12:00, when all of these are asked.
+    const ON_THE_TENTH: u32 = day(40, 12);
+
+    /// What is said of the bills between two times.
+    fn of_range(rows: &[ReportedRow], bills: &[BillRow], [from, until]: [u32; 2]) -> Notes {
+        let range = Range {
+            from: from.into(),
+            until: until.into(),
+            now: ON_THE_TENTH.into(),
+        };
+        let meets = |bill: &&BillRow| bill.starts < until && bill.ends > from;
+        let bills: Vec<BillRow> = bills.iter().filter(meets).cloned().collect();
+        let sources = read(rows);
+        let kept_from = rows.iter().map(|row| row.kept_from).max();
+        let picked = Picked::of(&bills, &sources, &range, kept_from.unwrap_or_default());
+        of_bills(&sources, &picked)
+    }
+
+    const NOVEMBER: [u32; 2] = [day(1, 0), day(31, 0)];
+
+    /// T6.
+    #[test]
+    fn what_is_said_of_whole_bills() {
+        const NOT_STATED: &str =
+            "aws-main does not state up to when it is complete; its costs can be missing";
+        let notes = of_range(&two_sources(), &their_bills(), NOVEMBER);
+        let by_source = concat!(
+            r#"{"attribution":"bill","complete_until":["#,
+            r#"{"source_id":"gcp-main","granularity":"hour","#,
+            r#""from":"2026-09-01T00:00:00Z","until":"2026-12-09T08:00:00Z"},"#,
+            r#"{"source_id":"aws-main","granularity":"day","from":null,"until":null}],"#,
+        );
+        assert_eq!(
+            notes.facts,
+            [
+                by_source,
+                r#""bills":["#,
+                r#"{"source_id":"gcp-main","billing_account":"A","month":"2026-11","#,
+                r#""from":"2026-11-01T07:00:00Z","until":"2026-12-01T08:00:00Z","state":"closed"},"#,
+                r#"{"source_id":"aws-main","billing_account":"C","month":"2026-11","#,
+                r#""from":"2026-11-01T00:00:00Z","until":"2026-12-01T00:00:00Z","state":"unknown"}]}"#,
+            ]
+            .concat()
+        );
+        assert_eq!(
+            notes.warnings,
+            [
+                NOT_STATED,
+                "aws-main has no bill in this range for account D"
+            ]
+        );
+        assert_eq!(notes.infos, ["whole bills counted: 2026-11"]);
+
+        // This month, and since October.
+        let complete_to = "data complete to 2026-12-09T08:00:00Z (gcp-main)";
+        let notes = of_range(&two_sources(), &their_bills(), [day(31, 0), ON_THE_TENTH]);
+        assert_eq!(notes.warnings, [complete_to, NOT_STATED]);
+        assert_eq!(notes.infos, ["whole bills counted: 2026-12 (open)"]);
+        let notes = of_range(&two_sources(), &their_bills(), [OCTOBER, ON_THE_TENTH]);
+        assert_eq!(
+            notes.infos,
+            ["whole bills counted: 2026-10, 2026-11, 2026-12 (open)"]
+        );
+
+        // Of a month's two bills one is open.
+        let of_c = [
+            bill("aws-main", "C", [day(31, 0), day(39, 0)]),
+            bill("aws-main", "C", [day(39, 0), day(62, 0)]),
+        ];
+        let of_aws = &two_sources()[1..];
+        let notes = of_range(of_aws, &of_c, [day(31, 0), ON_THE_TENTH]);
+        assert_eq!(notes.infos, ["whole bills counted: 2026-12 (open)"]);
+
+        // None counts: November as New York has it, and an hour.
+        let warnings = |rows: &[ReportedRow], bills: &[BillRow], range| {
+            let notes = of_range(rows, bills, range);
+            (notes.warnings, notes.infos)
+        };
+        let to_new_york = [day(1, 4), day(31, 5)];
+        let (said, _) = warnings(of_aws, &their_bills(), to_new_york);
+        let of_d = "this range does not hold most of the bill of account D for 2026-12 (aws-main)";
+        assert_eq!(said, [NOT_STATED, of_d]);
+        let of_a = &two_sources()[..1];
+        let (said, infos) = warnings(of_a, &their_bills(), [day(31, 7), day(31, 9)]);
+        let two_months = "this range does not hold most of the bill of account A for 2026-11, \
+                          2026-12 (gcp-main)";
+        assert_eq!(said, [two_months]);
+        assert_eq!(infos, [""; 0]);
+
+        // Bills from before the first time kept, whatever else the account
+        // has.
+        let mut kept = two_sources();
+        for row in &mut kept {
+            row.kept_from = day(1, 0);
+        }
+        let (said, _) = warnings(&kept[..1], &their_bills(), [OCTOBER, day(31, 8)]);
+        let expired = "bills that began before 2026-11-01T00:00:00Z are no longer all kept: not \
+                       counted for account A (gcp-main)";
+        assert_eq!(said, [expired]);
+
+        // Twelve accounts.
+        let twelve: Vec<String> = ('D'..='O').map(String::from).collect();
+        let accounts: Vec<&str> = twelve.iter().map(String::as_str).collect();
+        let of_twelve = ReportedRow {
+            last_epoch: 12,
+            kept_from: day(1, 0),
+            ..source("aws-main", &accounts, serde_json::json!({}))
+        };
+        let of_twelve = [of_twelve];
+        let bills = |periods: &[[u32; 2]]| -> Vec<BillRow> {
+            let accounts = accounts.iter();
+            let of_account = |account: &&str| {
+                let periods = periods.iter();
+                let bills = periods.map(|period| bill("aws-main", account, *period));
+                bills.collect::<Vec<_>>()
+            };
+            accounts.flat_map(of_account).collect()
+        };
+        let (said, _) = warnings(&of_twelve, &[], NOVEMBER);
+        let none = "aws-main has no bill in this range for 12 accounts, the first D";
+        assert_eq!(said, [NOT_STATED, none]);
+        let few_days = [day(28, 0), day(33, 0)];
+        let (said, _) = warnings(&of_twelve, &bills(&OF_MONTHS), few_days);
+        let too_little = "this range does not hold most of the bills of 12 accounts, the first D, \
+                          for 2026-11, 2026-12 (aws-main)";
+        assert_eq!(said, [NOT_STATED, too_little]);
+        let (said, _) = warnings(&of_twelve, &bills(&OF_MONTHS), [OCTOBER, day(1, 0)]);
+        let expired = "bills that began before 2026-11-01T00:00:00Z are no longer all kept: not \
+                       counted for 12 accounts, the first D (aws-main)";
+        assert_eq!(said, [NOT_STATED, expired]);
+
+        // Google's first bill of a source that began within it.
+        let first = ReportedRow {
+            first_reported: day(2, 0),
+            ..two_sources().swap_remove(0)
+        };
+        let of_google = [bill("gcp-main", "A", OF_GOOGLE[1])];
+        let notes = of_range(&[first], &of_google, NOVEMBER);
+        assert!(notes.facts.contains(r#""state":"unknown""#));
+        assert_eq!(
+            notes.warnings,
+            ["gcp-main is complete from 2026-11-02T00:00:00Z; costs before that can be missing"]
+        );
+
+        // Nothing of it is complete, and nothing of it is kept.
+        let main = || two_sources().swap_remove(0);
+        for (row, text) in [
+            (
+                ReportedRow {
+                    first_reported: 0,
+                    reported_to: 0,
+                    ..main()
+                },
+                "gcp-main has no complete day yet; its costs can be missing",
+            ),
+            (
+                ReportedRow {
+                    known_until: day(30, 0),
+                    kept_from: day(31, 0),
+                    ..main()
+                },
+                "gcp-main has nothing complete to show: it is complete to 2026-11-30T00:00:00Z, \
+                 and costs before 2026-12-01T00:00:00Z are no longer all kept; its costs can be \
+                 missing",
+            ),
+        ] {
+            let of_google = [bill("gcp-main", "A", OF_GOOGLE[2])];
+            let notes = of_range(&[row], &of_google, [day(31, 0), ON_THE_TENTH]);
+            assert!(notes.facts.contains(r#""state":"open""#), "{text}");
+            assert_eq!(notes.warnings, [text]);
+        }
+
+        // One that has never delivered.
+        let notes = of_range(&four_sources()[3..], &[], NOVEMBER);
+        assert_eq!(
+            notes.warnings,
+            ["azure-main has not reported yet; its costs are not in this answer"]
+        );
+        assert!(notes.facts.ends_with(r#""bills":[]}"#), "{}", notes.facts);
+        assert_eq!(notes.infos, [""; 0]);
     }
 }

@@ -22,6 +22,8 @@ pub struct Language {
     pub member: &'static str,
     /// The stage before it: how far the sources have reported.
     pub sources: &'static str,
+    /// The stage between them, of a query for whole bills: which there are.
+    pub bills: &'static str,
     pub compile: Compile,
 }
 
@@ -30,6 +32,7 @@ pub static LANGUAGES: &[Language] = &[Language {
     parameters: "cost_",
     member: "cost",
     sources: "cost_sources",
+    bills: "cost_bills",
     compile: pulsus_costql::query::compile,
 }];
 

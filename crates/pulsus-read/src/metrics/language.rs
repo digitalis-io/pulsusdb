@@ -4,8 +4,9 @@
 use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
 use pulsus_costql::errors::CostError;
+use pulsus_costql::query::bills::BillRow;
 use pulsus_costql::query::render::Statement;
-use pulsus_costql::query::{Asked, Asking};
+use pulsus_costql::query::{Asking, BillTables, Next};
 use pulsus_model::Tenant;
 use pulsus_promql::Annotations;
 use pulsus_promql::parser::Expr;
@@ -16,6 +17,7 @@ use super::exec::{
 };
 use super::explain::Trace;
 use super::promql_recent::Kind;
+use super::refresh::now_unix_ms;
 use crate::languages::Language;
 use crate::logql::error::ReadError;
 use crate::logql::{ExactAnswer, QueryResult};
@@ -56,8 +58,9 @@ struct LineRow {
 }
 
 impl MetricsEngine {
-    /// Answers a query of `language`: how far its sources have reported, and
-    /// then the costs, unless none can be in the answer.
+    /// Answers a query of `language`: how far its sources have reported, which
+    /// whole bills it is for, if it is for those, and then the costs, unless
+    /// none can be in the answer.
     pub(super) async fn answer_language(
         &self,
         language: &'static Language,
@@ -71,6 +74,7 @@ impl MetricsEngine {
         let asking = Asking {
             tenant: tenant.as_str(),
             tables,
+            asked_at: now_unix_ms() / 1_000,
         };
         let parameters = &self.wanted.parameters;
         let asked = (language.compile)(expr, &planned.plan, parameters, &asking)?;
@@ -81,18 +85,33 @@ impl MetricsEngine {
         // Its rows decide the next statement.
         self.lead();
         let mut rows: Vec<ReportedRow> = Vec::new();
-        self.read_language(&asked, sources.clone(), |row| {
+        self.read_language(tables, sources.clone(), |row| {
             rows.push(row);
             Ok(())
         })
         .await?;
-        let mut compiled = asked.compiled(&rows)?;
+        let mut compiled = match asked.after_sources(rows)? {
+            Next::Ready(compiled) => compiled,
+            Next::Bills(question) => {
+                let statement = question.statement();
+                if let Some(trace) = explain.as_deref_mut() {
+                    trace.language(language.bills, statement, false);
+                }
+                let mut bills: Vec<BillRow> = Vec::new();
+                self.read_language(tables, statement.clone(), |row| {
+                    bills.push(row);
+                    Ok(())
+                })
+                .await?;
+                question.compiled(bills)?
+            }
+        };
         let budget = SampleBudget::new(self.limits().max_samples());
         if let Some(costs) = compiled.statement().cloned() {
             if let Some(trace) = explain {
                 trace.language(language.member, &costs, true);
             }
-            self.read_language(&asked, costs, |row: LineRow| {
+            self.read_language(tables, costs, |row: LineRow| {
                 let points = compiled.take(row.labels, row.points)?;
                 budget.charge(points).map_err(ReadError::QueryTooBroad)
             })
@@ -111,6 +130,9 @@ impl MetricsEngine {
         for warning in answer.warnings {
             annotations.plain_warning(warning);
         }
+        for info in answer.infos {
+            annotations.plain_info(info);
+        }
         let answer = ExactAnswer {
             range: planned.kind == Kind::Range,
             series: answer.series,
@@ -125,18 +147,18 @@ impl MetricsEngine {
     /// language is its refusal.
     async fn read_language<Row: ChRow>(
         &self,
-        asked: &Asked,
+        tables: &BillTables,
         statement: Statement,
         each: impl FnMut(Row) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
         let sent = self.outgoing(LinesRead {
             statement,
-            most_rows_read: asked.most_rows_read(),
+            most_rows_read: tables.most_rows_read,
         });
         let read = self.dispatch.fetch_each_with(sent, each).await;
         match &read {
             Err(ReadError::Clickhouse(ChError::Server { code, .. })) => {
-                match asked.refusal(*code) {
+                match tables.refusal(*code) {
                     Some(refusal) => Err(refusal.into()),
                     None => read,
                 }

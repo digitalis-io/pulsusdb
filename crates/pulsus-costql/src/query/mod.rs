@@ -8,9 +8,11 @@
 //! | [`question`] | which plan asks what, and what is refused |
 //! | [`grid`] | the windows and the times of a request, and what becomes of each |
 //! | [`render`] | the statements' texts and their parameters |
+//! | [`bills`] | which whole bills a range picks, and the state of each |
 //! | [`money`] | how money is rounded and printed |
 //! | [`notes`] | what an answer says beside its amounts |
 
+pub mod bills;
 pub mod grid;
 pub mod money;
 pub mod notes;
@@ -22,6 +24,7 @@ pub(crate) mod testing;
 
 use std::collections::BTreeSet;
 
+use bills::{BillRow, Picked, Range};
 use grid::Window;
 use notes::{Found, Notes};
 use pulsus_catalogue::claim::CatalogueTables;
@@ -74,6 +77,8 @@ pub struct BillTables {
 pub struct Asking<'a> {
     pub tenant: &'a str,
     pub tables: &'a BillTables,
+    /// The time at which the request is answered, in Unix seconds.
+    pub asked_at: i64,
 }
 
 impl BillTables {
@@ -87,6 +92,17 @@ impl BillTables {
             log_comment: None,
         }
     }
+
+    /// What an error of ClickHouse means for any statement of a query; `None`
+    /// for one that every query is answered alike.
+    pub fn refusal(&self, code: i32) -> Option<CostError> {
+        match code {
+            UNKNOWN_TABLE => Some(CostError::NotBuilt),
+            TOO_MANY_ROWS => Some(CostError::TooManyRows(self.most_rows_read)),
+            _ if NOT_READABLE.contains(&code) => Some(CostError::NotReadable),
+            _ => None,
+        }
+    }
 }
 
 /// A query that is accepted, before it is known how far its sources have
@@ -96,7 +112,28 @@ pub struct Asked {
     question: Question,
     tenant: String,
     tables: BillTables,
+    asked_at: i64,
     sources: Statement,
+}
+
+/// What follows once it is known.
+#[derive(Debug)]
+pub enum Next {
+    /// The bills in its range are read first.
+    Bills(BillsQuestion),
+    Ready(Compiled),
+}
+
+/// A query for whole bills, before it is known which there are.
+#[derive(Debug)]
+pub struct BillsQuestion {
+    asked: Asked,
+    in_scope: InScope,
+    /// The last publication that it reads.
+    epoch: u64,
+    /// From when on the bills are all kept.
+    kept_from: u32,
+    statement: Statement,
 }
 
 /// A query's statement, and what becomes of the rows.
@@ -104,6 +141,8 @@ pub struct Asked {
 pub struct Compiled {
     question: Question,
     in_scope: InScope,
+    /// Those that count, if the query is for whole bills.
+    picked: Option<Picked>,
     statement: Option<Statement>,
     most_series: u64,
     /// The rows taken, each series' points by the number of their window.
@@ -135,6 +174,7 @@ pub struct Answer {
     pub facts: String,
     /// What the response says beside the series.
     pub warnings: Vec<String>,
+    pub infos: Vec<String>,
     /// Whether `limit` has left series out.
     pub cut: bool,
 }
@@ -153,6 +193,7 @@ pub fn compile(
         question,
         tenant: asking.tenant.to_owned(),
         tables: asking.tables.clone(),
+        asked_at: asking.asked_at,
     })
 }
 
@@ -162,10 +203,10 @@ impl Asked {
         &self.sources
     }
 
-    /// The question at the limits that the rows of [`Asked::sources`] set.
-    pub fn compiled(&self, rows: &[ReportedRow]) -> Result<Compiled, CostError> {
+    /// What follows from the rows of [`Asked::sources`].
+    pub fn after_sources(self, rows: Vec<ReportedRow>) -> Result<Next, CostError> {
         let sources = rows.iter().map(Source::of).collect::<Result<Vec<_>, _>>()?;
-        let question = self.question.clone();
+        let question = &self.question;
         let filters: Vec<SourceFilter<'_>> = question
             .filters
             .iter()
@@ -173,11 +214,14 @@ impl Asked {
             .collect();
         let labels: Vec<Option<Tells>> = question.labels.iter().map(|label| label.tells).collect();
         let in_scope = InScope::new(sources, &filters, &labels);
-        let asking = Asking {
-            tenant: &self.tenant,
-            tables: &self.tables,
-        };
         let epoch = rows.iter().map(|row| row.last_epoch).max();
+        let epoch = epoch.unwrap_or_default();
+        Ok(Next::Ready(self.of_charges(in_scope, epoch)))
+    }
+
+    /// The question at the limits of its sources.
+    fn of_charges(self, in_scope: InScope, epoch: u64) -> Compiled {
+        let question = &self.question;
         let statement = in_scope
             .figures()
             .filter(|figures| {
@@ -191,37 +235,52 @@ impl Asked {
                 let earliest = figures.all().map(|limits| limits.from).min();
                 let latest = figures.all().map(|limits| limits.until).max();
                 let reported = render::Reported {
-                    epoch: epoch.unwrap_or_default(),
+                    epoch,
                     from: first.max(earliest.unwrap_or_default()),
                     until: last.min(latest.unwrap_or_default()),
                     starts: figures.side(Side::Start, first, last),
                     cutoffs: figures.side(Side::Cutoff, first, last),
                 };
-                render::costs(&question, &asking, &reported)
+                render::costs(question, &self.asking(), &reported)
             });
-        Ok(Compiled {
-            question,
+        self.compiled(in_scope, None, statement)
+    }
+
+    fn compiled(
+        self,
+        in_scope: InScope,
+        picked: Option<Picked>,
+        statement: Option<Statement>,
+    ) -> Compiled {
+        Compiled {
+            question: self.question,
             in_scope,
+            picked,
             statement,
             most_series: self.tables.most_series,
             taken: Vec::new(),
-        })
-    }
-
-    /// How many rows either statement may read.
-    pub fn most_rows_read(&self) -> u64 {
-        self.tables.most_rows_read
-    }
-
-    /// What an error of ClickHouse means for either statement; `None` for one
-    /// that every query is answered alike.
-    pub fn refusal(&self, code: i32) -> Option<CostError> {
-        match code {
-            UNKNOWN_TABLE => Some(CostError::NotBuilt),
-            TOO_MANY_ROWS => Some(CostError::TooManyRows(self.tables.most_rows_read)),
-            _ if NOT_READABLE.contains(&code) => Some(CostError::NotReadable),
-            _ => None,
         }
+    }
+
+    fn asking(&self) -> Asking<'_> {
+        Asking {
+            tenant: &self.tenant,
+            tables: &self.tables,
+            asked_at: self.asked_at,
+        }
+    }
+}
+
+impl BillsQuestion {
+    /// The bills that meet the range.
+    pub fn statement(&self) -> &Statement {
+        &self.statement
+    }
+
+    /// The question over the bills that count among `rows`, those of
+    /// [`BillsQuestion::statement`].
+    pub fn compiled(self, _rows: Vec<BillRow>) -> Result<Compiled, CostError> {
+        Ok(self.asked.compiled(self.in_scope, None, None))
     }
 }
 
@@ -281,7 +340,11 @@ impl Compiled {
         shown.truncate(most);
 
         let told: Vec<Found<'_>> = shown.iter().chain(&without).map(Answered::found).collect();
-        let Notes { facts, warnings } = notes::notes(
+        let Notes {
+            facts,
+            warnings,
+            infos,
+        } = notes::notes(
             self.in_scope.sources(),
             &question.grid,
             question.amount,
@@ -292,6 +355,7 @@ impl Compiled {
             series: shown.into_iter().map(|answered| answered.series).collect(),
             facts,
             warnings,
+            infos,
             cut,
         }
     }
@@ -363,7 +427,10 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{DAY, DECEMBER, Times, as_they_came, asking, planned, single};
+    use super::testing::{
+        DAY, DECEMBER, OF_GOOGLE, OF_MONTHS, Times, as_they_came, asking, bill, planned, single,
+        their_bills, two_sources,
+    };
     use super::*;
     use crate::coverage::testing::{complete, day, four_sources};
 
@@ -376,10 +443,17 @@ mod tests {
         compile(&expr, &plan, &[], &asking(&tables)).expect("it is accepted")
     }
 
+    /// What follows on `rows` for a name that goes by the charges' dates.
+    fn ready(asked: Asked, rows: &[ReportedRow]) -> Compiled {
+        match asked.after_sources(rows.to_vec()) {
+            Ok(Next::Ready(compiled)) => compiled,
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Of a source whose costs count as they came.
     fn compiled(query: &str, times: Times, most_series: u64) -> Compiled {
-        let asked = asked(query, times, most_series);
-        asked.compiled(&as_they_came()).expect("it reads")
+        ready(asked(query, times, most_series), &as_they_came())
     }
 
     fn take(
@@ -502,8 +576,8 @@ mod tests {
     /// T8, the errors of ClickHouse.
     #[test]
     fn what_an_error_of_the_database_means() {
-        let asked = asked(BY_PROVIDER, Times::instant(DECEMBER), 2);
-        let text = |code| asked.refusal(code).map(|refused| refused.text());
+        let tables = single();
+        let text = |code| tables.refusal(code).map(|refused| refused.text());
         assert_eq!(
             [60, 158, 369, 241].map(text),
             [
@@ -548,10 +622,7 @@ mod tests {
         let entry =
             |account: &str, day: i64, reason: &str| (account.to_owned(), day, reason.to_owned());
         let by_account = "sum by (billing_account) (sum_over_time(costql:list[1d]))";
-        let ask = |times: Times, rows: &[ReportedRow]| {
-            let asked = asked(by_account, times, 9);
-            asked.compiled(rows).expect("it reads")
-        };
+        let ask = |times: Times, rows: &[ReportedRow]| ready(asked(by_account, times, 9), rows);
         // 1 to 5 December; A is complete to the 2nd, 08:00. A null in a whole
         // window, in a shortened one, and where the window is not reported,
         // which is the reason then.
@@ -635,7 +706,7 @@ mod tests {
         let main = four_sources().swap_remove(0);
         let until = |rows: &[ReportedRow]| {
             let sum = "sum(sum_over_time(costql:effective[30d]))";
-            let compiled = asked(sum, after, 9).compiled(rows).expect("it reads");
+            let compiled = ready(asked(sum, after, 9), rows);
             let statement = compiled.statement().expect("there is one");
             let mut parameters = statement.parameters.iter();
             let until = parameters.find(|(name, _)| name == "until");
@@ -649,14 +720,140 @@ mod tests {
         );
     }
 
+    /// What a query for whole bills is, once `rows` say which there are.
+    fn of_bills(
+        query: &str,
+        times: Times,
+        sources: Vec<ReportedRow>,
+        rows: Vec<BillRow>,
+    ) -> Compiled {
+        match asked(query, times, 9).after_sources(sources) {
+            Ok(Next::Bills(question)) => question.compiled(rows).expect("it reads"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The accounts of the bills that an answer names, each with its month.
+    fn bills_named(answer: &Answer) -> Vec<String> {
+        let facts: serde_json::Value = serde_json::from_str(&answer.facts).expect("JSON");
+        let bills = facts["bills"].as_array().expect("the bills");
+        let name = |bill: &serde_json::Value| {
+            let text = |field: &str| bill[field].as_str().unwrap_or_default().to_owned();
+            format!("{} {}", text("billing_account"), text("month"))
+        };
+        bills.iter().map(name).collect()
+    }
+
+    fn sent<'a>(compiled: &'a Compiled, wanted: &str) -> &'a str {
+        let statement = compiled.statement().expect("there is one");
+        let mut parameters = statement.parameters.iter();
+        let found = parameters.find(|(name, _)| name == wanted);
+        found.map_or("", |(_, value)| value)
+    }
+
+    /// T5.
+    #[test]
+    fn bills_into_an_answer() {
+        let by_account = "sum by (billing_account) (sum_over_time(costql:invoice[30d]))";
+        let november = Times::instant(DECEMBER);
+        // What the statement answers: the bills that meet November.
+        let meets = |row: &BillRow| row.starts < day(31, 0) && row.ends > day(1, 0);
+        let mut rows = their_bills();
+        rows.retain(meets);
+        // Of a source that this tenant does not have.
+        rows.push(bill("other", "A", OF_MONTHS[1]));
+        let mut compiled = of_bills(by_account, november, two_sources(), rows);
+        let periods = "[(1793491200,1796083200),(1793516400,1796112000)]";
+        assert_eq!(sent(&compiled, "periods"), periods);
+        assert_eq!(
+            take(&mut compiled, &["A", "GBP", "GBP"], &[(0, "342")]),
+            Ok(1)
+        );
+        assert_eq!(
+            take(&mut compiled, &["C", "USD", "USD"], &[(0, "30.5")]),
+            Ok(1)
+        );
+        let answer = compiled.answer(None);
+        let of_invoice = |account: &str, currency: &str, amount: &str| {
+            let labels = [
+                ("billing_account", account),
+                ("currency", currency),
+                ("billing_currency", currency),
+            ];
+            let mut series = series(&labels, &[(DECEMBER, amount)]);
+            series.labels[3].1 = "billed".to_owned();
+            series
+        };
+        assert_eq!(
+            answer.series,
+            [
+                of_invoice("A", "GBP", "342.00"),
+                of_invoice("C", "USD", "30.50")
+            ]
+        );
+        assert_eq!(bills_named(&answer), ["C 2026-11", "A 2026-11"]);
+        assert_eq!(answer.infos, ["whole bills counted: 2026-11"]);
+
+        // From 1 October to now. Two accounts have one period, and the filter
+        // leaves a source and an account out.
+        let noon = Times::instant(DECEMBER + 9 * DAY + DAY / 2);
+        let since_october = |filter: &str| {
+            let query = format!("sum(sum_over_time(costql:invoice{filter}[1692h]))");
+            of_bills(&query, noon, two_sources(), their_bills())
+        };
+        let of_aws = since_october(r#"{provider="AWS"}"#);
+        let periods = "[(1790812800,1793491200),(1793491200,1796083200),(1796083200,1798761600)]";
+        assert_eq!(sent(&of_aws, "periods"), periods);
+        let of_c = ["C 2026-10", "C 2026-11", "C 2026-12"];
+        let of_both = [&of_c[..], &["D 2026-12"]].concat();
+        assert_eq!(bills_named(&of_aws.answer(None)), of_both);
+        let of_c_alone = since_october(r#"{provider="AWS", billing_account!="D"}"#);
+        assert_eq!(bills_named(&of_c_alone.answer(None)), of_c);
+
+        // October's bills are no longer all kept.
+        let mut sources = two_sources();
+        for row in &mut sources {
+            row.kept_from = day(1, 0);
+        }
+        let sum = "sum(sum_over_time(costql:invoice[1692h]))";
+        let kept = of_bills(sum, noon, sources, their_bills());
+        let periods = "[(1793491200,1796083200),(1793516400,1796112000),\
+                       (1796083200,1798761600),(1796112000,1798790400)]";
+        assert_eq!(sent(&kept, "periods"), periods);
+        assert_eq!(
+            bills_named(&kept.answer(None)),
+            [
+                "C 2026-11",
+                "C 2026-12",
+                "D 2026-12",
+                "A 2026-11",
+                "A 2026-12"
+            ]
+        );
+
+        // No bill counts, and no source has delivered.
+        let none = of_bills(by_account, november, two_sources(), Vec::new());
+        assert!(none.statement().is_none());
+        let answer = none.answer(None);
+        assert_eq!((answer.series.len(), bills_named(&answer).len()), (0, 0));
+        assert_eq!(answer.infos, [""; 0]);
+        for sources in [four_sources().split_off(3), Vec::new()] {
+            let nothing = ready(asked(by_account, november, 9), &sources);
+            assert!(nothing.statement().is_none());
+            assert!(bills_named(&nothing.answer(None)).is_empty());
+        }
+        let bill_of_october = [bill("gcp-main", "A", OF_GOOGLE[0])];
+        let too_early = of_bills(by_account, november, two_sources(), bill_of_october.into());
+        assert!(too_early.statement().is_none());
+    }
+
     /// What speaks of single series is that of the series that stay.
     #[test]
     fn a_limit_on_the_series() {
         let by_account = "sum by (billing_account) (sum_over_time(costql:list[84h]))";
         let noon = Times::instant(DECEMBER + 2 * DAY + DAY / 2);
         let answer = |limit: Option<usize>| {
-            let asked = asked(by_account, noon, 9);
-            let mut of_four = asked.compiled(&four_sources()).expect("it reads");
+            let mut of_four = ready(asked(by_account, noon, 9), &four_sources());
             for (account, currency, amount) in [
                 ("C", "USD", "3"),
                 ("B", "GBP", "2"),

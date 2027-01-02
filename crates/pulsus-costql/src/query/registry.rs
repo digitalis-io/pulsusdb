@@ -1,6 +1,7 @@
 //! What a cost name and a label of one is. Both are rows here, and no other
 //! code compares a name, a label or a provider with a text.
 
+use crate::catalogue::DateBasis;
 use crate::coverage::Tells;
 
 /// What every cost name begins with.
@@ -13,6 +14,8 @@ pub struct CostName {
     pub column: &'static str,
     /// What its `cost_basis` says.
     pub basis: &'static str,
+    /// What a time range picks of it.
+    pub dates: DateBasis,
 }
 
 pub static NAMES: &[CostName] = &[
@@ -20,21 +23,25 @@ pub static NAMES: &[CostName] = &[
         name: "costql:billed",
         column: "BilledCost",
         basis: "billed",
+        dates: DateBasis::Charges,
     },
     CostName {
         name: "costql:effective",
         column: "EffectiveCost",
         basis: "effective",
+        dates: DateBasis::Charges,
     },
     CostName {
         name: "costql:list",
         column: "ListCost",
         basis: "list",
+        dates: DateBasis::Charges,
     },
     CostName {
         name: "costql:contracted",
         column: "ContractedCost",
         basis: "contracted",
+        dates: DateBasis::Charges,
     },
 ];
 
@@ -77,7 +84,9 @@ pub enum Source {
     /// The `basis` of the name that is asked.
     Basis,
     Fixed(&'static str),
-    /// A date, which the time range picks.
+    /// The month of a line's bill.
+    BillMonth,
+    /// Another date, which the time range picks.
     Date,
 }
 
@@ -220,7 +229,7 @@ impl Label {
         match self.source {
             Source::Basis => Some(amount.basis),
             Source::Fixed(text) => Some(text),
-            Source::Column(_) | Source::Date => None,
+            Source::Column(_) | Source::BillMonth | Source::Date => None,
         }
     }
 }
@@ -275,15 +284,17 @@ mod tests {
     fn names_and_labels() {
         let names: Vec<_> = NAMES
             .iter()
-            .map(|name| (name.name, name.column, name.basis))
+            .map(|name| (name.name, name.column, name.basis, name.dates))
             .collect();
+        let charges = DateBasis::Charges;
         assert_eq!(
             names,
             [
-                ("costql:billed", "BilledCost", "billed"),
-                ("costql:effective", "EffectiveCost", "effective"),
-                ("costql:list", "ListCost", "list"),
-                ("costql:contracted", "ContractedCost", "contracted"),
+                ("costql:billed", "BilledCost", "billed", charges),
+                ("costql:effective", "EffectiveCost", "effective", charges),
+                ("costql:list", "ListCost", "list", charges),
+                ("costql:contracted", "ContractedCost", "contracted", charges),
+                ("costql:invoice", "BilledCost", "billed", DateBasis::Bills),
             ]
         );
         assert_eq!(
@@ -292,7 +303,6 @@ mod tests {
                 "pricing_currency_effective",
                 "consumed_quantity",
                 "pricing_quantity",
-                "invoice",
                 "invoice_effective",
                 "invoice_list",
                 "invoice_contracted",
@@ -358,7 +368,7 @@ mod tests {
                 ("cost_basis", Source::Basis, always),
                 ("cost_origin", Source::Fixed("provider"), always),
                 ("cost_kind", Source::Fixed("money"), always),
-                ("billing_month", Source::Date, when_named),
+                ("billing_month", Source::BillMonth, when_named),
                 ("billing_period_start", Source::Date, when_named),
                 ("charge_month", Source::Date, when_named),
                 ("charge_period_start", Source::Date, when_named),

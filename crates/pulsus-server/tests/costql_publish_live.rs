@@ -133,12 +133,16 @@ async fn a_bill_is_published() {
     of_t2.publish(&server, "t2", &of_t2.delivery("revision-1", &[1]));
 
     let all_are = async |ctx: &str, expected: [[String; 2]; 3]| {
-        assert_eq!(reports.by_month("t1").await, expected, "{ctx}");
-        let seven = months(["", ""], ["GBP 7 1", "GBP 7 1"], ["", ""]);
-        assert_eq!(reports.by_month("t2").await, seven, "{ctx}, t2");
+        assert_eq!(reports.by_month(port, "t1").await, expected, "{ctx}");
+        let seven = months(["", ""], ["GBP 7 1", "GBP 7.00"], ["", ""]);
+        assert_eq!(reports.by_month(port, "t2").await, seven, "{ctx}, t2");
         assert_eq!(health(&server, "t1", "gcp-two"), of_two, "{ctx}");
     };
-    let november = |sums| months(["", ""], [sums, sums], ["", ""]);
+    // The bill has the same sum as the charges.
+    let november = |sums: &str| {
+        let (sum, _) = sums.rsplit_once(' ').expect("a number of lines");
+        months(["", ""], [sums, &format!("{sum}.00")], ["", ""])
+    };
     all_are("before E1", november("GBP 6000 2")).await;
 
     // E1, with two lines that are equal (AT02), and E2.
@@ -253,15 +257,15 @@ async fn a_bill_is_published() {
             Bill::of(&in_december),
             months(
                 ["", ""],
-                ["GBP 6000 2", "GBP 6000 2"],
-                ["GBP 50 1", "GBP 50 1"],
+                ["GBP 6000 2", "GBP 6000.00"],
+                ["GBP 50 1", "GBP 50.00"],
             ),
         ),
         (7, eighty, november("GBP 6080 3")),
         (
             8,
             Bill::of(&with_credit),
-            months(["GBP -20 1", ""], ["GBP 6080 3", "GBP 6060 4"], ["", ""]),
+            months(["GBP -20 1", ""], ["GBP 6080 3", "GBP 6060.00"], ["", ""]),
         ),
     ] {
         let body = bill.delivery(&format!("revision-{revision}"), &[revision]);
@@ -1085,6 +1089,7 @@ async fn a_report_sees_one_bill() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_reads_its_own_bills() {
     skip_unless_live!();
+    let port = 31_653;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_publish_it_ranges"))
         .await
         .with_cost_tables()
@@ -1095,7 +1100,9 @@ async fn a_report_reads_its_own_bills() {
         first: &client,
         other: &client,
     };
-    reports_read_their_own_bills(&books, &[reports(&client, &database)]).await;
+    let server = spawn(port, &database);
+    let reports = (reports(&client, &database), server.port);
+    reports_read_their_own_bills(&books, &[reports]).await;
 }
 
 /// T12: R4 and R6, and how much is read for them.
