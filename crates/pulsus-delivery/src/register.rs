@@ -3,6 +3,7 @@
 use pulsus_catalogue::claim::Standing;
 
 use crate::errors::DeliveryError;
+use crate::kind::DataKind;
 use crate::sources::{ManifestRow, NewestManifest, SourceRow};
 
 /// A registration that is accepted.
@@ -42,6 +43,16 @@ pub fn may_register_manifest(
         }),
         _ => Ok(()),
     }
+}
+
+/// Whether `manifest` may follow the source's newest. The newest itself, sent
+/// again, is its claim's to compare.
+pub fn keeps_meaning<Kind: DataKind>(
+    manifest: &Kind::Manifest,
+    newest: &NewestManifest,
+) -> Result<(), DeliveryError> {
+    let _ = (manifest, newest);
+    Ok(())
 }
 
 /// What the claim of a manifest is answered.

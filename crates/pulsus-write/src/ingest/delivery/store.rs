@@ -20,6 +20,7 @@ use futures::Stream;
 use pulsus_catalogue::claim::ClaimError;
 use pulsus_clickhouse::{BrokenOff, ChClient, ChError, QuerySettings};
 use pulsus_delivery::catalogue::{DigestRow, Uuid};
+use pulsus_delivery::create::Delivery;
 use pulsus_delivery::errors::DeliveryError;
 use pulsus_delivery::kind::{DataKind, ExpectedPart};
 use pulsus_delivery::part::{LineSink, LinesTable, PartRead, SinkError};
@@ -48,6 +49,7 @@ struct Digests {
 pub(super) async fn store_lines<Kind: DataKind>(
     to: &Destination,
     part: ExpectedPart,
+    delivery: &Delivery<Kind>,
     manifest: Kind::Manifest,
     kept: Kept,
     turn: OwnedSemaphorePermit,
@@ -61,7 +63,7 @@ pub(super) async fn store_lines<Kind: DataKind>(
         batch_id: part.batch_id,
         settings: insert_settings(to.tables.settings()),
     };
-    let plan = Kind::plan(part, manifest);
+    let plan = Kind::plan(part, delivery, manifest);
     tokio::spawn(async move {
         let _turn = turn;
         inserts.run::<Kind>(plan, kept, answer).await;

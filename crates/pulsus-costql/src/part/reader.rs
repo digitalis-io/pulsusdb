@@ -6,7 +6,7 @@ use std::fs::File;
 use super::cell::{Cells, Value};
 use super::check::{Check, LineChecks, missing_columns};
 use super::columns::targets;
-use super::encode::Encoder;
+use super::encode::{Encoder, SHARD_LINES};
 use super::line::{CURRENCY, Delivered, Maker, Stored, digest, write_line};
 use super::pages::Opened;
 use crate::focus::Version;
@@ -81,7 +81,7 @@ pub fn read_part(
                 faults,
                 row_count,
                 totals,
-                insert: Insert::default(),
+                insert: Insert::in_runs_of(SHARD_LINES),
             };
             if opened.line_count != plan.row_count {
                 part.faults.of_file("", Check::RowCount);

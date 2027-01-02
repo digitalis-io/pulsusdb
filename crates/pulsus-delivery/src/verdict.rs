@@ -17,10 +17,12 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// `hash` is that of all digests; `None` is answered when it is needed
+    /// `registered` is what the import's row has of its source, and `hash`
+    /// that of all digests; `None` is answered when it is needed
     /// and not given.
     pub fn of<Kind: DataKind>(
         delivery: &Delivery<Kind>,
+        registered: &[String],
         parts: &[HeldPart<Kind>],
         hash: Option<&str>,
     ) -> Option<Verdict> {
@@ -31,7 +33,11 @@ impl Verdict {
         if hash? != delivery.content_hash {
             faults.push((0, String::new(), "content_hash".to_owned()));
         }
-        faults.extend(Kind::verdict(delivery, &summaries(parts)));
+        faults.extend(Kind::verdict(
+            delivery,
+            &vec![String::new(); registered.len()],
+            &summaries(parts),
+        ));
         Some(match faults.is_empty() {
             true => Verdict::Validated,
             false => Verdict::Failed(faults),

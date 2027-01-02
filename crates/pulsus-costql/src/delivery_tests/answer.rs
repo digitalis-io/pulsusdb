@@ -116,8 +116,11 @@ fn what_a_create_answers() {
         named: None,
     };
     let sent = create(1, HASH);
-    let (none, stale) = ("None", "Some(StaleSequence)");
-    let conflict = "Some(SequenceConflict)";
+    let (none, stale) = (
+        "None",
+        "Some(KeptOut { why: StaleSequence, by_source: None })",
+    );
+    let conflict = "Some(KeptOut { why: SequenceConflict, by_source: None })";
     let claim = |attempt, reason: &str| {
         format!(
             "Claim {{ attempt: {attempt}, quarantine: {reason}, \

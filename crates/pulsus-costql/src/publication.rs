@@ -473,7 +473,7 @@ mod tests {
         own.sequence = vec![1, 7];
         assert_eq!(
             next_to(&[own], of_november()),
-            Next::Refused(Quarantine::StaleSequence)
+            Next::Refused(Quarantine::StaleSequence.into())
         );
         assert_eq!(
             next(
@@ -484,7 +484,7 @@ mod tests {
                 NOW,
                 77
             ),
-            Next::Refused(Quarantine::StaleSequence)
+            Next::Refused(Quarantine::StaleSequence.into())
         );
 
         // The dates: November's, then those of December's first days.

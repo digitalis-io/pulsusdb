@@ -137,6 +137,8 @@ pub struct NewestManifest {
     pub versions: u64,
     /// 0 when there is none.
     pub newest: u64,
+    /// The `content` of that version; empty when there is none.
+    pub newest_content: String,
     /// 1 when the version asked for is.
     pub registered: u8,
     /// Its `content`; empty when it is not registered.
@@ -184,10 +186,11 @@ impl Counted for NewestManifest {
 }
 
 const MANIFEST_NEWEST: &str = "\
-SELECT registration, source_claims, source_holders, versions, newest, registered, manifest, manifest_claims, manifest_holders, {servers} AS servers
+SELECT registration, source_claims, source_holders, versions, newest, newest_content, registered, manifest, manifest_claims, manifest_holders, {servers} AS servers
 FROM (SELECT any(content) AS registration, uniqExact(claim_id) AS source_claims, uniqExact(hostName()) AS source_holders
       FROM {all_servers:{language}_sources} WHERE tenant_id = {tenant:String} AND source_id = {source_id:String}) AS source
-CROSS JOIN (SELECT count() AS versions, max(mapping_version) AS newest, countIf(mapping_version = {mapping_version:UInt64}) > 0 AS registered,
+CROSS JOIN (SELECT count() AS versions, max(mapping_version) AS newest, argMax(content, mapping_version) AS newest_content,
+                   countIf(mapping_version = {mapping_version:UInt64}) > 0 AS registered,
                    anyIf(content, mapping_version = {mapping_version:UInt64}) AS manifest, max(claims) AS manifest_claims, min(holders) AS manifest_holders
             FROM (SELECT mapping_version, any(content) AS content, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
                   FROM {all_servers:{language}_manifests}
@@ -305,6 +308,7 @@ mod tests {
             source_holders: servers,
             versions: versions.len() as u64,
             newest: versions.iter().copied().max().unwrap_or(0),
+            newest_content: String::new(),
             registered: u8::from(versions.contains(&2)),
             manifest: String::new(),
             manifest_claims: 1,

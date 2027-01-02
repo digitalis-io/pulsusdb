@@ -93,6 +93,8 @@ pub(crate) fn write(event: Event<'_>) {
             outcome = %outcome.unwrap_or("other bills of the tenant are being published"),
             "a try to publish a bill has ended"
         ),
+        // What keeps a bill out, its import's answer says.
+        Event::KeptOut { .. } => {}
         Event::EpochsMissing { tenant } => tracing::warn!(
             target: "pulsus_write::ingest::costql::publishing",
             "cost publication: not every server has all epochs of tenant {tenant} up to its newest"

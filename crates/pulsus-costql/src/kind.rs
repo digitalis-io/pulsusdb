@@ -7,14 +7,11 @@ use pulsus_catalogue::claim::{CatalogueTables, Statement};
 use pulsus_delivery::answer::Registered;
 use pulsus_delivery::catalogue::{StoredFault, Uuid};
 use pulsus_delivery::create::{Delivery, Terms, key_of};
-use pulsus_delivery::errors::DeliveryError;
 use pulsus_delivery::fields::{Field, Object, Refusal, SentFields};
-use pulsus_delivery::import::Quarantine;
 use pulsus_delivery::kind::{DataKind, ExpectedPart, SourceManifest, SourceRegistration};
 use pulsus_delivery::log::Event;
 use pulsus_delivery::part::{LineSink, PartRead, SinkError};
-use pulsus_delivery::publish::{Contender, Epoch, Ready};
-use pulsus_delivery::sources::NewestManifest;
+use pulsus_delivery::publish::{Contender, Epoch, KeptOut, Ready};
 use serde_json::json;
 
 use crate::bill::{self, BillTerms, ShownSums};
@@ -83,7 +80,7 @@ impl DataKind for CostQl {
         Manifest::parse(body)
     }
 
-    fn keeps_meaning_of(_: &Manifest, _: &NewestManifest) -> Result<(), DeliveryError> {
+    fn keeps_meaning_of(_: &Manifest, _: &Manifest) -> Result<(), Refusal> {
         Ok(())
     }
 
@@ -122,7 +119,7 @@ impl DataKind for CostQl {
     type Plan = Plan;
     type Summary = Vec<TotalsRow>;
 
-    fn plan(part: ExpectedPart, manifest: Manifest) -> Plan {
+    fn plan(part: ExpectedPart, _: &Delivery<CostQl>, manifest: Manifest) -> Plan {
         Plan {
             tenant: part.tenant,
             source_id: part.source_id,
@@ -151,7 +148,11 @@ impl DataKind for CostQl {
         })
     }
 
-    fn verdict(delivery: &Delivery<CostQl>, summaries: &[&Vec<TotalsRow>]) -> Vec<StoredFault> {
+    fn verdict(
+        delivery: &Delivery<CostQl>,
+        _: &[String],
+        summaries: &[&Vec<TotalsRow>],
+    ) -> Vec<StoredFault> {
         bill::differences(&delivery.own.control_totals, &bill::sums_of(summaries))
     }
 
@@ -171,6 +172,7 @@ impl DataKind for CostQl {
         tables: &CatalogueTables,
         tenant: &str,
         source_id: &str,
+        _: &Delivery<CostQl>,
         batches: &[Uuid],
     ) -> Statement {
         catalogue::lines_held_statement(tables, tenant, source_id, batches)
@@ -199,8 +201,9 @@ impl DataKind for CostQl {
         newest_version: Option<u64>,
         earlier: &[Publication],
         bill: &Contender<'_, CostQl>,
-    ) -> Result<(), Quarantine> {
-        publication::may_publish(newest_version, earlier.first(), &bill.candidate())
+    ) -> Result<(), KeptOut> {
+        publication::may_publish(newest_version, earlier.first(), &bill.candidate())?;
+        Ok(())
     }
 
     fn log(event: Event<'_>) {

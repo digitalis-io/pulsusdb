@@ -4,6 +4,7 @@
 use std::io;
 
 use crate::create::ImportId;
+use crate::publish::KeptOut;
 
 /// What an import held when something was done with it.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +55,12 @@ pub enum Event<'a> {
         lost_epochs: u64,
         /// `None`: the tenant's other publications took too long.
         outcome: Option<&'a str>,
+    },
+    /// It may not count: found at its create, or before its publication.
+    KeptOut {
+        import: &'a ImportId,
+        source_id: &'a str,
+        kept_out: &'a KeptOut,
     },
     /// No server that answers has all epochs up to the tenant's newest.
     EpochsMissing {

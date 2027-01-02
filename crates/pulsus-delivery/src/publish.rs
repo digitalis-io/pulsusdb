@@ -14,6 +14,24 @@ use crate::import::Quarantine;
 use crate::kind::{DataKind, EarlierPublication, LinesOfShard};
 use crate::publications::NewestEpoch;
 
+/// Why a delivery may not become its scope's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptOut {
+    pub why: Quarantine,
+    /// The source that has the scope, when it is another's. The log names
+    /// it, and no answer.
+    pub by_source: Option<String>,
+}
+
+impl From<Quarantine> for KeptOut {
+    fn from(why: Quarantine) -> KeptOut {
+        KeptOut {
+            why,
+            by_source: None,
+        }
+    }
+}
+
 /// What the order of a scope's deliveries is decided by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate<'a> {
@@ -106,10 +124,11 @@ pub async fn lines_held<Kind: DataKind>(
     tables: &CatalogueTables,
     tenant: &str,
     source_id: &str,
+    delivery: &Delivery<Kind>,
     batches: &[Uuid],
     deadline: Instant,
 ) -> Result<Option<Vec<Kind::Held>>, ClaimError> {
-    let statement = Kind::held(tables, tenant, source_id, batches);
+    let statement = Kind::held(tables, tenant, source_id, delivery, batches);
     read_once(client, tables, &statement, deadline).await
 }
 
@@ -152,7 +171,7 @@ pub struct Epoch {
 pub enum Next<Kind: DataKind> {
     /// The import has its publication already.
     Done,
-    Refused(Quarantine),
+    Refused(KeptOut),
     /// This row is to be claimed.
     Claim(Box<Kind::PublicationRow>),
 }
@@ -185,8 +204,8 @@ pub fn next<Kind: DataKind>(
         identity,
         attempt,
     };
-    if let Err(why) = Kind::may_publish(source.newest, under_key, &contender) {
-        return Next::Refused(why);
+    if let Err(kept_out) = Kind::may_publish(source.newest, under_key, &contender) {
+        return Next::Refused(kept_out.why.into());
     }
     let epoch = Epoch {
         number: newest.next(),

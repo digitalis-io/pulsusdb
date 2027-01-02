@@ -22,6 +22,9 @@ pub enum DeliveryError {
     OtherContent(String),
     #[error("manifest {asked} is below the newest, {newest}")]
     BelowNewest { asked: u64, newest: u64 },
+    /// What the newest manifest says has to stay, in the kind's own words.
+    #[error("{0}")]
+    OtherMeaning(Refusal),
     #[error("no import {0}")]
     NoImport(String),
     #[error("import {import} is quarantined")]
@@ -103,6 +106,7 @@ impl DeliveryError {
             }
             DeliveryError::PartsMissing { .. } => (None, 409, "conflict"),
             DeliveryError::BelowNewest { .. }
+            | DeliveryError::OtherMeaning(_)
             | DeliveryError::Quarantined { .. }
             | DeliveryError::Expired { .. }
             | DeliveryError::NotReplayable { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),

@@ -183,11 +183,14 @@ impl<Kind: DataKind> Committed<Kind> {
         client: &ChClient,
         tables: &CatalogueTables,
     ) -> Result<Option<Verdict>, ClaimError> {
-        if let Some(verdict) = Verdict::of(&self.delivery, &self.parts, None) {
+        let registered = &self.attempt.import.registered;
+        let verdict =
+            |hash: Option<&str>| Verdict::of(&self.delivery, registered, &self.parts, hash);
+        if let Some(verdict) = verdict(None) {
             return Ok(Some(verdict));
         }
         let hash = self.hash(client, tables).await?;
-        Ok(hash.and_then(|hash| Verdict::of(&self.delivery, &self.parts, Some(&hash))))
+        Ok(hash.and_then(|hash| verdict(Some(&hash))))
     }
 
     /// The SHA-256 of all digests, read from one server part by part.

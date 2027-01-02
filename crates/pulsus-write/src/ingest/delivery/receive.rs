@@ -190,7 +190,8 @@ impl Intake {
         };
         let began = Instant::now();
         // The tenant has its place until the part's row stands.
-        let (read, _place) = store_lines::<Kind>(to, part, manifest, kept, turn).await?;
+        let (read, _place) =
+            store_lines::<Kind>(to, part, &sent.delivery, manifest, kept, turn).await?;
         let row = part_row(&sent, sha256, bytes, read)?;
         Kind::log(Event::PartArrived {
             import: &sent.id,

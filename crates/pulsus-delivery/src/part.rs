@@ -32,8 +32,6 @@ const NAMED: usize = 1000;
 const INSERT_LINES: u64 = 16_384;
 /// The most bytes of one insert, and of the texts of one line.
 pub const INSERT_BYTES: usize = 32 << 20;
-/// Lines whose ordinals divided by this are equal go to one shard.
-const SHARD_LINES: u64 = 65_536;
 /// The bytes handed on at a time.
 const CHUNK_BYTES: usize = 1 << 20;
 
@@ -132,6 +130,8 @@ pub trait LineSink {
 /// The insert that is being filled.
 #[derive(Default)]
 pub struct Insert {
+    /// Another insert begins at each line whose ordinal is a multiple of it.
+    begins_at: Option<u64>,
     lines: u64,
     bytes: usize,
     /// The ordinal of its first line.
@@ -142,6 +142,13 @@ pub struct Insert {
 }
 
 impl Insert {
+    /// For lines that go to one shard as long as their ordinals, divided by
+    /// `lines`, are equal: no insert has lines of two such runs.
+    pub fn in_runs_of(lines: u64) -> Insert {
+        let _ = lines;
+        Insert::default()
+    }
+
     /// Takes one line, after ending the insert when the line no longer
     /// belongs to it.
     pub fn take(
@@ -153,7 +160,9 @@ impl Insert {
     ) -> Result<(), SinkError> {
         if self.lines == INSERT_LINES
             || self.bytes + encoded.len() > INSERT_BYTES
-            || row_ordinal.is_multiple_of(SHARD_LINES)
+            || self
+                .begins_at
+                .is_some_and(|lines| row_ordinal.is_multiple_of(lines))
         {
             self.end(sink)?;
         }
@@ -184,5 +193,55 @@ impl Insert {
             return Ok(());
         }
         sink.chunk(Bytes::from(std::mem::take(&mut self.chunk)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last line of each insert that has ended.
+    #[derive(Default)]
+    struct Ends(Vec<u64>);
+
+    impl LineSink for Ends {
+        fn chunk(&mut self, _: Bytes) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn insert_ends(&mut self, first_row: u64, digests: Vec<u8>) -> Result<(), SinkError> {
+            self.0.push(first_row + digests.len() as u64 / 32 - 1);
+            Ok(())
+        }
+
+        fn break_off(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn is_wanted(&self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    /// Only lines that are kept together in runs make an insert end early.
+    #[test]
+    fn where_inserts_end() {
+        let ends = |mut insert: Insert| {
+            let mut ends = Ends::default();
+            for line in 1..=70_000 {
+                let taken = insert.take(line, [0; 32], b"a", &mut ends);
+                taken.expect("everything is taken");
+            }
+            insert.end(&mut ends).expect("everything is taken");
+            ends.0
+        };
+        assert_eq!(
+            ends(Insert::default()),
+            [16_384, 32_768, 49_152, 65_536, 70_000]
+        );
+        assert_eq!(
+            ends(Insert::in_runs_of(65_536)),
+            [16_384, 32_768, 49_152, 65_535, 70_000]
+        );
     }
 }

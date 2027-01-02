@@ -157,7 +157,7 @@ fn what_a_delivery_lacks() {
             .map(|(number, sums)| part(number, sums))
             .collect();
         let delivery = delivery(1, parts.len() as u64, declared);
-        let verdict = |hash| text(Verdict::of(&delivery, &held, hash));
+        let verdict = |hash| text(Verdict::of(&delivery, &[], &held, hash));
         assert_eq!(verdict(Some(HASH)), answer, "{case}");
         assert_eq!(verdict(None), "needs the hash", "{case}");
     }
@@ -165,19 +165,19 @@ fn what_a_delivery_lacks() {
     let of_one = delivery(1, 1, good);
     let held = [part(1, good)];
     assert_eq!(
-        text(Verdict::of(&of_one, &held, Some(&changed))),
+        text(Verdict::of(&of_one, &[], &held, Some(&changed))),
         "failed: 0  content_hash"
     );
     let held = [part(1, &[("GBP", 1, 80)])];
     assert_eq!(
-        text(Verdict::of(&of_one, &held, Some(&changed))),
+        text(Verdict::of(&of_one, &[], &held, Some(&changed))),
         "failed: 0  content_hash, 0 BilledCost control_totals, 0 EffectiveCost control_totals"
     );
     let fault = (1, "BilledCost".to_owned(), "not_null".to_owned());
     let faulty = HeldPart::confirmed(2, Vec::new(), vec![fault], 1);
     let held = [part(1, good), faulty];
     assert_eq!(
-        text(Verdict::of(&delivery(1, 2, good), &held, None)),
+        text(Verdict::of(&delivery(1, 2, good), &[], &held, None)),
         "failed: "
     );
 }

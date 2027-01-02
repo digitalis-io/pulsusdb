@@ -7,9 +7,9 @@ use crate::catalogue::{Attempt, HeldPart};
 use crate::create::{Delivery, ImportId, PartRows, are_all_parts, is_hex};
 use crate::errors::{DeliveryError, not_readable};
 use crate::fields::Refusal;
-use crate::import::{ImportState, LOAD_FAILED, Quarantine};
+use crate::import::{ImportState, LOAD_FAILED};
 use crate::kind::DataKind;
-use crate::publish::Contender;
+use crate::publish::{Contender, KeptOut};
 use crate::sources::NewestManifest;
 
 /// What the catalogue says of the source that a delivery names.
@@ -85,7 +85,7 @@ pub enum CreateImport<'a, Kind: DataKind> {
     /// New: an import of its own, quarantined when a reason is given.
     Claim {
         attempt: u32,
-        quarantine: Option<Quarantine>,
+        quarantine: Option<KeptOut>,
         /// What its row keeps of the source.
         registered: Vec<String>,
     },

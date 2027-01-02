@@ -143,7 +143,14 @@ async fn try_to_publish<Kind: DataKind>(
     };
     match claim_next_epoch::<Kind, _>(client, tables, tenant, scope_key, this_try, decide).await? {
         Claimed::Ours => in_words("published"),
-        Claimed::Not(Next::Refused(why)) => record(client, tables, import, why.reason()).await,
+        Claimed::Not(Next::Refused(kept_out)) => {
+            Kind::log(Event::KeptOut {
+                import: &import.id,
+                source_id,
+                kept_out: &kept_out,
+            });
+            record(client, tables, import, kept_out.why.reason()).await
+        }
         Claimed::Not(_) => in_words("published before"),
     }
 }
@@ -218,6 +225,7 @@ async fn extent_when_ready<Kind: DataKind>(
             tables,
             tenant,
             source_id,
+            &import.delivery,
             &batches,
             deadline.into_std(),
         );

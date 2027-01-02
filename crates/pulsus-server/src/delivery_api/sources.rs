@@ -127,7 +127,7 @@ async fn claim_manifest<Kind: DataKind>(
     )
     .await?;
     register::may_register_manifest(&sent, &newest)?;
-    Kind::keeps_meaning_of(manifest, &newest)?;
+    register::keeps_meaning::<Kind>(manifest, &newest)?;
     let standing = claim::claim(client, tables, sent.clone()).await?;
     register::register_manifest(&sent, &standing)
 }

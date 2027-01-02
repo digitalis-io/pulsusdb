@@ -26,6 +26,7 @@ use pulsus_delivery::create::{Delivery, ImportId};
 use pulsus_delivery::errors::DeliveryError;
 use pulsus_delivery::import::{COMMIT_STEP, COMMITTED, ImportView, Quarantine, REPLAYED};
 use pulsus_delivery::kind::DataKind;
+use pulsus_delivery::log::Event;
 use pulsus_delivery::publications::scope_publications;
 use pulsus_delivery::publish::of_scope;
 use pulsus_delivery::sources::newest_manifest;
@@ -252,7 +253,8 @@ impl<Kind: DataKind> Imports<Kind> {
                     quarantine,
                     registered,
                 } => {
-                    let quarantine_reason = quarantine.map_or("", Quarantine::reason);
+                    let why = quarantine.as_ref().map(|kept_out| kept_out.why);
+                    let quarantine_reason = why.map_or("", Quarantine::reason);
                     let row = ImportRow {
                         tenant_id: self.tenant.clone(),
                         identity: identity.clone(),
@@ -268,6 +270,13 @@ impl<Kind: DataKind> Imports<Kind> {
                     };
                     match claim::claim(client, tables, row).await? {
                         Standing::Ours(row) => {
+                            if let Some(kept_out) = &quarantine {
+                                Kind::log(Event::KeptOut {
+                                    import: &id(attempt),
+                                    source_id,
+                                    kept_out,
+                                });
+                            }
                             let mut created = Attempt::created(row);
                             if let Some(under_key) = &under_key {
                                 created.place_among(&delivery, under_key);

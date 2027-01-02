@@ -483,10 +483,15 @@ impl Books<'_> {
         if batches.is_empty() {
             return ready::<LinesHeld>(&[], 0).expect("nothing is missing");
         }
+        // The batches alone say whose lines they are.
+        let bill = delivery("any", &sha256_hex(b""), 1, 1).to_string();
+        let bill = pulsus_costql::bill::delivery(bill.as_bytes()).expect("a delivery");
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let (client, tables) = (self.first, &self.tables);
-            let held = lines_held::<CostQl>(client, tables, tenant, "gcp-main", batches, deadline);
+            let (source_id, bill) = ("gcp-main", &bill);
+            let held =
+                lines_held::<CostQl>(client, tables, tenant, source_id, bill, batches, deadline);
             let held = held.await.expect("the lines held").expect("an answer");
             if let Some(dates) = ready(&held, lines) {
                 return dates;
