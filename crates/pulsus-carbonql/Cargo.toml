@@ -9,6 +9,9 @@ publish = false
 [dependencies]
 pulsus-catalogue = { path = "../pulsus-catalogue" }
 pulsus-delivery = { path = "../pulsus-delivery" }
+pulsus-language = { path = "../pulsus-language" }
+pulsus-model = { path = "../pulsus-model" }
+pulsus-re2 = { path = "../pulsus-re2" }
 # Days and times as a sender writes them.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # `#[derive(Row)]` expands to paths rooted at `clickhouse::`.

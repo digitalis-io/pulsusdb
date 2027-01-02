@@ -53,6 +53,7 @@ data:
       cache_max_series: 50000
       cache_ttl: 60s
       cache_window: 24h
+      carbon_max_series: 10000
       cost_max_rows_read: 1000000000
       cost_max_series: 10000
       logql_scan_budget_bytes: 50GiB

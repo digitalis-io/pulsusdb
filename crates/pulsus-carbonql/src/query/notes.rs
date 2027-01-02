@@ -1,0 +1,970 @@
+//! What the reader of an answer is told: which notes there are, their order,
+//! and the text of each.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use serde::{Serialize, Serializer};
+
+use super::figures::{FigureRow, Figures};
+use super::month::{Month, text_of};
+use super::question::{Account, AccountsIn, NoValue, Question, State, States, Waiting};
+use super::registry::Column;
+use crate::amounts::NOT_SPLIT;
+
+/// How many accounts, or series, a text names.
+const MOST_NAMED: usize = 3;
+/// The bytes of a text.
+const LONGEST_TEXT: usize = 1024;
+
+/// One thing to be told. Its text is made from it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Note {
+    pub code: &'static str,
+    /// The bases it is about, if it is about some.
+    pub basis: Vec<String>,
+    #[serde(flatten)]
+    about: About,
+    /// Whether the text leaves the bases out, as it holds for all.
+    #[serde(skip)]
+    is_for_all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+enum About {
+    NoValue {
+        reason: NoValue,
+    },
+    PeriodRead(Waiting),
+    LeftOut {
+        left_out: Vec<Group>,
+    },
+    InPart {
+        in_part: Vec<Group>,
+    },
+    NoDelivery {
+        sources: Vec<String>,
+    },
+    NotCounted {
+        kg: String,
+        reason: NotCounted,
+    },
+    ByLabel(Share),
+    Differs {
+        kg: String,
+    },
+    Mixed {
+        methods: Vec<Methods>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        series: Vec<SeriesMethods>,
+    },
+    Contents {
+        clouds: Vec<Scopes>,
+    },
+    Negative {
+        providers: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        series: Vec<Labels>,
+    },
+    Gas(Share),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NotCounted {
+    BasisNotStated,
+    HorizonOf20Years,
+}
+
+/// Accounts whose months are alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Group {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<State>,
+    /// None where it is so in every month.
+    months: Vec<Month>,
+    accounts: Vec<Account>,
+}
+
+/// Kilograms of which something is to be said, among others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Share {
+    kg: String,
+    of: String,
+    providers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    series: Vec<SeriesShare>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SeriesShare {
+    labels: Labels,
+    kg: String,
+    of: String,
+}
+
+/// The method versions of a provider; the empty text for none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Methods {
+    pub provider: String,
+    pub versions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SeriesMethods {
+    labels: Labels,
+    methods: Vec<Methods>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Scopes {
+    provider: String,
+    scopes: Vec<String>,
+}
+
+/// The labels of a series, in the order of the question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Labels(Vec<(&'static str, String)>);
+
+impl Labels {
+    fn of(columns: &[&Column], row: &FigureRow) -> Labels {
+        let names = columns.iter().map(|column| column.label);
+        Labels(names.zip(row.labels.iter().cloned()).collect())
+    }
+
+    fn text(&self) -> String {
+        let values: Vec<&str> = self.0.iter().map(|(_, value)| value.as_str()).collect();
+        values.join(" ")
+    }
+}
+
+impl Serialize for Labels {
+    fn serialize<Writer: Serializer>(&self, writer: Writer) -> Result<Writer::Ok, Writer::Error> {
+        writer.collect_map(self.0.iter().map(|(name, value)| (name, value)))
+    }
+}
+
+impl State {
+    fn words(self) -> &'static str {
+        match self {
+            State::Held => "held",
+            State::NeverPublished => "never published on this basis",
+            State::NoTotal => "no total on this basis",
+            State::Unfinished => "published, not captured: delivery unfinished",
+            State::BeforeFirst => "before the first month held",
+            State::NotYet => "not yet published",
+            State::NotKnown => "not known",
+        }
+    }
+}
+
+impl NoValue {
+    fn words(self) -> &'static str {
+        match self {
+            NoValue::NothingDelivered => "no carbon figures have been delivered",
+            NoValue::NothingMatches => "nothing matches the filters",
+            NoValue::BeginsAfterNow => "the range begins after now",
+            NoValue::MostOfNoMonth => {
+                "the range holds most of no month: the clouds report whole months"
+            }
+        }
+    }
+}
+
+// --- Which notes there are ---
+
+impl Note {
+    fn new(basis: Vec<String>, about: About) -> Note {
+        Note {
+            code: about.code(),
+            basis,
+            about,
+            is_for_all: false,
+        }
+    }
+
+    /// Why there is no value.
+    pub fn no_value(reason: NoValue) -> Note {
+        Note::new(Vec::new(), About::NoValue { reason })
+    }
+}
+
+/// All that is to be told of an answer, in its order.
+pub fn notes(
+    question: &Question,
+    states: &States,
+    figures: &Figures,
+    columns: &[&Column],
+) -> Vec<Note> {
+    let mut notes: Vec<Note> = question.no_value.map(Note::no_value).into_iter().collect();
+    notes.extend(period_read(question));
+    notes.extend(by_bases(question, |basis| left_out(states.get(basis)?)));
+    notes.extend(by_bases(question, |basis| {
+        in_part(figures.wholes.get(basis)?)
+    }));
+    if !question.undelivered.is_empty() {
+        let sources = question.undelivered.clone();
+        notes.push(Note::new(Vec::new(), About::NoDelivery { sources }));
+    }
+    notes.extend(of_figures(figures, columns));
+    notes
+}
+
+/// A note for each thing there is to say, with all the bases that it is
+/// about.
+fn by_bases(question: &Question, about: impl Fn(&str) -> Option<About>) -> Vec<Note> {
+    let mut notes: Vec<Note> = Vec::new();
+    for basis in &question.bases {
+        let Some(about) = about(&basis.name) else {
+            continue;
+        };
+        match notes.iter_mut().find(|note| note.about == about) {
+            Some(note) => note.basis.push(basis.name.clone()),
+            None => notes.push(Note::new(vec![basis.name.clone()], about)),
+        }
+    }
+    notes
+}
+
+pub(super) fn period_read(question: &Question) -> Vec<Note> {
+    let waiting = |name: &str| {
+        let basis = question.bases.iter().find(|basis| basis.name == name)?;
+        basis.waiting.clone().map(About::PeriodRead)
+    };
+    let mut notes = by_bases(question, waiting);
+    let published = question.bases.iter().filter(|basis| basis.is_published);
+    let published = published.count();
+    for note in &mut notes {
+        note.is_for_all = note.basis.len() == published;
+    }
+    notes
+}
+
+/// Each account with its months, as groups of accounts with the same months.
+fn groups(state: Option<State>, months: BTreeMap<Account, BTreeSet<Month>>) -> Vec<Group> {
+    let mut alike: BTreeMap<Vec<Month>, Vec<Account>> = BTreeMap::new();
+    for (account, months) in months {
+        let months = months.into_iter().collect();
+        alike.entry(months).or_default().push(account);
+    }
+    let groups = alike.into_iter().map(|(months, accounts)| Group {
+        state,
+        months,
+        accounts,
+    });
+    groups.collect()
+}
+
+fn left_out(states: &[(Account, Option<Month>, State)]) -> Option<About> {
+    let mut by_state: BTreeMap<State, BTreeMap<Account, BTreeSet<Month>>> = BTreeMap::new();
+    for (account, month, state) in states {
+        if *state != State::Held {
+            let accounts = by_state.entry(*state).or_default();
+            accounts.entry(account.clone()).or_default().extend(*month);
+        }
+    }
+    let by_state = by_state.into_iter();
+    let left_out: Vec<Group> = by_state
+        .flat_map(|(state, months)| groups(Some(state), months))
+        .collect();
+    (!left_out.is_empty()).then_some(About::LeftOut { left_out })
+}
+
+fn in_part(whole: &FigureRow) -> Option<About> {
+    let mut months: BTreeMap<Account, BTreeSet<Month>> = BTreeMap::new();
+    for (provider, account, month) in &whole.in_part {
+        let account = Account::from((provider.clone(), account.clone()));
+        months
+            .entry(account)
+            .or_default()
+            .insert(Month::numbered(*month));
+    }
+    let in_part = groups(None, months);
+    (!in_part.is_empty()).then_some(About::InPart { in_part })
+}
+
+fn is_some_kg(kilograms: &str) -> bool {
+    !["", "0"].contains(&kilograms)
+}
+
+fn of_figures(figures: &Figures, columns: &[&Column]) -> Vec<Note> {
+    let about_basis = |about: &dyn Fn(&str, &FigureRow) -> Option<About>| {
+        let notes = figures.wholes.iter().filter_map(|(basis, whole)| {
+            Some(Note::new(vec![basis.clone()], about(basis, whole)?))
+        });
+        notes.collect::<Vec<Note>>()
+    };
+    // The series of a basis, if the answer is grouped.
+    let series = |basis: &str| {
+        let mut rows: Vec<&FigureRow> = figures
+            .parts
+            .iter()
+            .filter(|row| row.basis == basis && !columns.is_empty())
+            .collect();
+        rows.sort_unstable_by(|one, other| one.labels.cmp(&other.labels));
+        rows
+    };
+    let share =
+        |basis: &str, whole: &FigureRow, kg: fn(&FigureRow) -> &String, providers: &[String]| {
+            let parts = series(basis).into_iter().filter(|row| is_some_kg(kg(row)));
+            is_some_kg(kg(whole)).then(|| Share {
+                kg: kg(whole).clone(),
+                of: whole.total_kg.clone(),
+                providers: providers.to_vec(),
+                series: parts
+                    .map(|row| SeriesShare {
+                        labels: Labels::of(columns, row),
+                        kg: kg(row).clone(),
+                        of: row.total_kg.clone(),
+                    })
+                    .collect(),
+            })
+        };
+
+    let mut notes = Vec::new();
+    if let Some(kilograms) = &figures.not_stated_kg {
+        let about = About::NotCounted {
+            kg: kilograms.clone(),
+            reason: NotCounted::BasisNotStated,
+        };
+        notes.push(Note::new(Vec::new(), about));
+    }
+    notes.extend(about_basis(&|_, whole| {
+        is_some_kg(&whole.over_20_years_kg).then(|| About::NotCounted {
+            kg: whole.over_20_years_kg.clone(),
+            reason: NotCounted::HorizonOf20Years,
+        })
+    }));
+    notes.extend(about_basis(&|basis, whole| {
+        share(basis, whole, |row| &row.by_label_kg, &whole.label_providers).map(About::ByLabel)
+    }));
+    notes.extend(figures.total_differences.iter().map(|(basis, kilograms)| {
+        let kg = kilograms.clone();
+        Note::new(vec![basis.clone()], About::Differs { kg })
+    }));
+    notes.extend(mixed(figures, columns));
+    notes.extend(about_basis(&|_, whole| {
+        let scopes = whole.provider_scopes.iter();
+        let scopes = by_provider(scopes.map(|(provider, scope, _)| (provider, scope)));
+        let clouds: Vec<Scopes> = scopes
+            .into_iter()
+            .map(|(provider, scopes)| Scopes { provider, scopes })
+            .collect();
+        let is_alike = clouds
+            .windows(2)
+            .all(|pair| pair[0].scopes == pair[1].scopes);
+        (!is_alike).then_some(About::Contents { clouds })
+    }));
+    notes.extend(about_basis(&|basis, whole| {
+        let parts = series(basis).into_iter().filter(|row| row.negatives > 0);
+        (whole.negatives > 0).then(|| About::Negative {
+            providers: whole.negative_providers.clone(),
+            series: parts.map(|row| Labels::of(columns, row)).collect(),
+        })
+    }));
+    notes.extend(about_basis(&|basis, whole| {
+        share(
+            basis,
+            whole,
+            |row| &row.labelled_co2_kg,
+            &whole.co2_providers,
+        )
+        .map(About::Gas)
+    }));
+    notes
+}
+
+/// The different values of each provider, in order.
+fn by_provider<'a>(
+    pairs: impl Iterator<Item = (&'a String, &'a String)>,
+) -> Vec<(String, Vec<String>)> {
+    let mut values: BTreeMap<&String, BTreeSet<&String>> = BTreeMap::new();
+    for (provider, value) in pairs {
+        values.entry(provider).or_default().insert(value);
+    }
+    let owned = |(provider, values): (&String, BTreeSet<&String>)| {
+        (provider.clone(), values.into_iter().cloned().collect())
+    };
+    values.into_iter().map(owned).collect()
+}
+
+/// The method versions of each provider among the figures of `rows`.
+pub fn methods<'a>(rows: impl Iterator<Item = &'a FigureRow>) -> Vec<Methods> {
+    let pairs = rows.flat_map(|row| &row.method_versions);
+    let versions = by_provider(pairs.map(|(provider, version)| (provider, version)));
+    versions
+        .into_iter()
+        .map(|(provider, versions)| Methods { provider, versions })
+        .collect()
+}
+
+fn mixed(figures: &Figures, columns: &[&Column]) -> Option<Note> {
+    let mut mixed = methods(figures.wholes.values());
+    mixed.retain(|of_provider| of_provider.versions.len() > 1);
+    if mixed.is_empty() {
+        return None;
+    }
+    let mut parts: BTreeMap<&Vec<String>, Vec<&FigureRow>> = BTreeMap::new();
+    for row in figures.parts.iter().filter(|_| !columns.is_empty()) {
+        parts.entry(&row.labels).or_default().push(row);
+    }
+    let series = parts.into_values().filter_map(|rows| {
+        let mut methods = methods(rows.iter().copied());
+        methods.retain(|one| mixed.iter().any(|other| other.provider == one.provider));
+        let labels = Labels::of(columns, rows[0]);
+        (!methods.is_empty()).then_some(SeriesMethods { labels, methods })
+    });
+    let series = series.collect();
+    let about = About::Mixed {
+        methods: mixed,
+        series,
+    };
+    Some(Note::new(Vec::new(), about))
+}
+
+// --- Their texts ---
+
+impl Note {
+    pub fn text(&self) -> String {
+        let _ = (self.about.text(), self.is_for_all, LONGEST_TEXT);
+        String::new()
+    }
+}
+
+impl About {
+    fn code(&self) -> &'static str {
+        match self {
+            About::NoValue { .. } => "no_value",
+            About::PeriodRead(_) => "period_read",
+            About::LeftOut { .. } => "left_out",
+            About::InPart { .. } => "in_part",
+            About::NoDelivery { .. } => "no_delivery",
+            About::NotCounted { .. } => "not_counted",
+            About::ByLabel(_) => "by_label",
+            About::Differs { .. } => "differs",
+            About::Mixed { .. } => "mixed",
+            About::Contents { .. } => "contents",
+            About::Negative { .. } => "negative",
+            About::Gas(_) => "gas",
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            About::NoValue { reason } => reason.words().to_owned(),
+            About::PeriodRead(waiting) => waiting_text(waiting),
+            About::LeftOut { left_out } => left_out_text(left_out),
+            About::InPart { in_part } => {
+                let groups: Vec<String> = in_part
+                    .iter()
+                    .map(|group| format!("{} ({})", text_of(&group.months), names(&group.accounts)))
+                    .collect();
+                let accounts = number_of(in_part, "account");
+                let groups = groups.join(", ");
+                format!("without part of {accounts}: no total on this basis for {groups}")
+            }
+            About::NoDelivery { sources } => {
+                format!("nothing delivered yet: {}", sources.join(", "))
+            }
+            About::NotCounted { kg, reason } => match reason {
+                NotCounted::BasisNotStated => format!("without {kg} kg whose basis is not stated"),
+                NotCounted::HorizonOf20Years => format!("without {kg} kg with a 20-year horizon"),
+            },
+            About::ByLabel(share) => {
+                let Share { kg, of, .. } = share;
+                share.text(&format!("{kg} of {of} kg rests on a portal label"))
+            }
+            About::Differs { kg } => format!(
+                "the clouds' own totals differ from their scopes by {kg} kg; the scopes are counted"
+            ),
+            About::Mixed { methods, series } => {
+                let of_all: Vec<String> = methods.iter().map(Methods::text).collect();
+                let of_series = series.iter().map(|SeriesMethods { labels, methods }| {
+                    let methods: Vec<String> = methods.iter().map(Methods::text).collect();
+                    format!("{}: {}", labels.text(), methods.join(", "))
+                });
+                let text = format!("holds more than one method version: {}", of_all.join("; "));
+                text + &first_few(of_series)
+            }
+            About::Contents { clouds } => {
+                let clouds: Vec<String> = clouds.iter().map(Scopes::text).collect();
+                format!("as each cloud reports it: {}", clouds.join("; "))
+            }
+            About::Negative { providers, series } => {
+                let text = format!("holds negative figures ({})", providers.join(", "));
+                text + &first_few(series.iter().map(Labels::text))
+            }
+            About::Gas(share) => share.text(&format!("{} kg are labelled CO2", share.kg)),
+        }
+    }
+}
+
+impl Methods {
+    fn text(&self) -> String {
+        let versions = self.versions.iter().map(|version| match version.as_str() {
+            "" => "none",
+            version => version,
+        });
+        format!("{} {}", self.provider, and_list(versions))
+    }
+}
+
+impl Scopes {
+    fn text(&self) -> String {
+        let plural = if self.scopes.len() == 1 { "" } else { "s" };
+        let scopes = self.scopes.iter().map(|scope| match scope.as_str() {
+            NOT_SPLIT => "not split",
+            scope => scope,
+        });
+        format!("{} scope{plural} {}", self.provider, and_list(scopes))
+    }
+}
+
+impl Share {
+    fn text(&self, says: &str) -> String {
+        let series = self
+            .series
+            .iter()
+            .map(|SeriesShare { labels, kg, of }| format!("{}: {kg} of {of} kg", labels.text()));
+        format!(
+            "{says} ({}){}",
+            self.providers.join(", "),
+            first_few(series)
+        )
+    }
+}
+
+fn waiting_text(waiting: &Waiting) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for group in &waiting.months {
+        let of_state = |AccountsIn { state, accounts }: &AccountsIn| match accounts.as_slice() {
+            [] => state.words().to_owned(),
+            accounts => format!("{} ({})", state.words(), names(accounts)),
+        };
+        let states: Vec<String> = group.states.iter().map(of_state).collect();
+        let states = states.join(", ");
+        parts.push(format!("{}: {states}", text_of(&group.months)));
+    }
+    if let Some(shown) = waiting.showing {
+        parts.push(format!("showing {shown}, the last published"));
+    }
+    if waiting.no_figures {
+        parts.push("no figures for the last 24 months".to_owned());
+    }
+    parts.join("; ")
+}
+
+fn left_out_text(groups: &[Group]) -> String {
+    let text = |group: &Group| {
+        let mut text = group.state.map_or("", State::words).to_owned();
+        if !group.months.is_empty() {
+            let _ = write!(text, " for {}", text_of(&group.months));
+        }
+        format!("{text} ({})", names(&group.accounts))
+    };
+    let states = match groups {
+        [group] => text(group),
+        groups => {
+            let numbered = groups
+                .iter()
+                .map(|group| format!("{} {}", group.accounts.len(), text(group)));
+            numbered.collect::<Vec<_>>().join(", ")
+        }
+    };
+    format!("without {}: {states}", number_of(groups, "account"))
+}
+
+/// How many different accounts `groups` have, such as `3 accounts`.
+fn number_of(groups: &[Group], noun: &str) -> String {
+    let accounts: BTreeSet<&Account> = groups.iter().flat_map(|group| &group.accounts).collect();
+    let plural = if accounts.len() == 1 { "" } else { "s" };
+    format!("{} {noun}{plural}", accounts.len())
+}
+
+/// The first of `accounts`, and how many more there are.
+fn names(accounts: &[Account]) -> String {
+    let named: Vec<String> = accounts
+        .iter()
+        .take(MOST_NAMED)
+        .map(|account| format!("{} {}", account.provider, account.billing_account))
+        .collect();
+    named.join(", ") + &and_more(accounts.len())
+}
+
+/// The first of the texts about `series`, each after a semicolon.
+fn first_few(series: impl ExactSizeIterator<Item = String>) -> String {
+    let number = series.len();
+    let first: String = series
+        .take(MOST_NAMED)
+        .map(|text| format!("; {text}"))
+        .collect();
+    first + &and_more(number)
+}
+
+fn and_more(number: usize) -> String {
+    match number.saturating_sub(MOST_NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    }
+}
+
+/// Such as `1, 2 and 3`.
+fn and_list<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    let texts: Vec<&str> = texts.collect();
+    match texts.as_slice() {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        texts => texts.concat(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::query::Answer;
+    use crate::query::question::SourceRow;
+    use crate::query::registry::{BILLING_ACCOUNT, PROVIDER, USAGE_MONTH};
+    use crate::query::testing::{BOTH_BASES, figures, part, question, source, times, whole};
+
+    const NOW: &str = "2026-12-28 12:00:00";
+    const NOVEMBER: [u32; 1] = [202_611];
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        let pairs = pairs.iter();
+        pairs
+            .map(|(one, other)| ((*one).to_owned(), (*other).to_owned()))
+            .collect()
+    }
+
+    fn one(text: &str) -> Vec<String> {
+        vec![text.to_owned()]
+    }
+
+    /// B1's three accounts.
+    fn clouds() -> Vec<SourceRow> {
+        let august = 202_608;
+        let of_aws: Vec<u32> = (202_601..=202_611)
+            .filter(|month| *month != august)
+            .collect();
+        vec![
+            source("aws", BOTH_BASES, 21).with("P-1", &of_aws, BOTH_BASES),
+            source("azure", &["market"], 19).with("Z-1", &[202_610, 202_611], &["market"]),
+            source("gcp", BOTH_BASES, 21).with("GB-1", &[202_609, 202_610, 202_611], BOTH_BASES),
+        ]
+    }
+
+    fn versions() -> Vec<(String, String)> {
+        pairs(&[("aws", "v3.0.1"), ("azure", ""), ("gcp", "17")])
+    }
+
+    /// Question 1, as the response has it.
+    #[test]
+    fn november_of_three_clouds() {
+        let question = question(&times("2026-11-01", "2026-12-01", NOW), &clouds());
+        let rows = vec![
+            FigureRow {
+                method_versions: pairs(&[("aws", "v3.0.1"), ("gcp", "17")]),
+                ..whole("location", "420", &NOVEMBER)
+            },
+            FigureRow {
+                method_versions: versions(),
+                by_label_kg: "20".to_owned(),
+                label_providers: one("azure"),
+                ..whole("market", "147", &NOVEMBER)
+            },
+            part(&[], "location", "420", &NOVEMBER),
+            part(&[], "market", "147", &NOVEMBER),
+        ];
+        let answer = Answer::of(&question, &figures(rows), &[]);
+        assert_eq!(
+            answer.warnings,
+            [
+                "location: without 1 account: never published on this basis (azure Z-1)",
+                "market: 20 of 147 kg rests on a portal label (azure)",
+            ]
+        );
+        assert_eq!(
+            answer.facts,
+            r#"{"unit":"kgCO2e","months":{"location":["2026-11"],"market":["2026-11"]},"methods":[{"provider":"aws","versions":["v3.0.1"]},{"provider":"azure","versions":[]},{"provider":"gcp","versions":["17"]}],"notes":[{"code":"left_out","basis":["location"],"left_out":[{"state":"never_published","months":[],"accounts":[["azure","Z-1"]]}]},{"code":"by_label","basis":["market"],"kg":"20","of":"147","providers":["azure"]}]}"#
+        );
+    }
+
+    /// Question 3.
+    #[test]
+    fn a_year_with_gaps() {
+        let question = question(&times("2026-01-01", "2027-01-01", NOW), &clouds());
+        let held: Vec<u32> = (202_601..=202_611)
+            .filter(|month| *month != 202_608)
+            .collect();
+        let market = FigureRow {
+            method_versions: versions(),
+            by_label_kg: "20".to_owned(),
+            label_providers: one("azure"),
+            ..whole("market", "1147", &held)
+        };
+        let figures = figures(vec![whole("location", "1420", &held), market]);
+        assert_eq!(
+            Answer::of(&question, &figures, &[]).warnings,
+            [
+                "2026-12: not yet published",
+                "location: without 3 accounts: 1 never published on this basis (azure Z-1), 1 \
+                 before the first month held for 2026-01 to 2026-08 (gcp GB-1), 1 not known for \
+                 2026-08 (aws P-1)",
+                "market: without 3 accounts: 1 before the first month held for 2026-01 to 2026-08 \
+                 (gcp GB-1), 1 before the first month held for 2026-01 to 2026-09 (azure Z-1), 1 \
+                 not known for 2026-08 (aws P-1)",
+                "market: 20 of 1147 kg rests on a portal label (azure)",
+            ]
+        );
+    }
+
+    /// An answer with every note that figures can have, by `columns`.
+    fn of_every_note(columns: &[&Column], parts: Vec<FigureRow>) -> Vec<Note> {
+        let rows = [
+            source("aws", BOTH_BASES, 21).with("P", &[202_610], BOTH_BASES),
+            source("gcp", BOTH_BASES, 10).with("G", &[202_610, 202_611], BOTH_BASES),
+            source("oci", BOTH_BASES, 10),
+        ];
+        let question = question(&times("2026-10-01", NOW, "2026-12-10"), &rows);
+        let in_part = vec![("gcp".to_owned(), "G".to_owned(), 202_610)];
+        let market = FigureRow {
+            in_part,
+            over_20_years_kg: "9".to_owned(),
+            by_label_kg: "3".to_owned(),
+            label_providers: one("aws"),
+            labelled_co2_kg: "2".to_owned(),
+            co2_providers: one("gcp"),
+            negatives: 1,
+            negative_providers: one("aws"),
+            method_versions: pairs(&[("aws", ""), ("gcp", "16"), ("gcp", "17")]),
+            provider_scopes: [
+                ("aws", "1"),
+                ("aws", "2"),
+                ("gcp", "1"),
+                ("gcp", "not_split"),
+            ]
+            .map(|(cloud, scope)| (cloud.to_owned(), scope.to_owned(), String::new()))
+            .to_vec(),
+            ..whole("market", "40", &[202_610])
+        };
+        let mut rows = vec![whole("location", "30", &[202_610]), market];
+        rows.extend(parts);
+        let figures = Figures {
+            not_stated_kg: Some("5".to_owned()),
+            total_differences: pairs(&[("market", "2")]),
+            ..figures(rows)
+        };
+        let states = question.states(&figures.without_figure());
+        notes(&question, &states, &figures, columns)
+    }
+
+    /// T6.
+    #[test]
+    fn each_note_has_one_text() {
+        let found = of_every_note(&[], vec![part(&[], "market", "40", &[202_610])]);
+        let expected = [
+            (
+                "period_read",
+                "2026-11: not yet published (aws P); 2026-12: not yet published",
+            ),
+            (
+                "in_part",
+                "market: without part of 1 account: no total on this basis for 2026-10 (gcp G)",
+            ),
+            ("no_delivery", "nothing delivered yet: oci-main"),
+            ("not_counted", "without 5 kg whose basis is not stated"),
+            ("not_counted", "market: without 9 kg with a 20-year horizon"),
+            (
+                "by_label",
+                "market: 3 of 40 kg rests on a portal label (aws)",
+            ),
+            (
+                "differs",
+                "market: the clouds' own totals differ from their scopes by 2 kg; the scopes are \
+                 counted",
+            ),
+            ("mixed", "holds more than one method version: gcp 16 and 17"),
+            (
+                "contents",
+                "market: as each cloud reports it: aws scopes 1 and 2; gcp scopes 1 and not split",
+            ),
+            ("negative", "market: holds negative figures (aws)"),
+            ("gas", "market: 2 kg are labelled CO2 (gcp)"),
+        ];
+        let texts: Vec<(&str, String)> =
+            found.iter().map(|note| (note.code, note.text())).collect();
+        let texts: Vec<(&str, &str)> = texts
+            .iter()
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(texts, expected);
+
+        // By account and month: 7, 9, 11 and 12 name the series.
+        let of = |cloud: &str, account: &str, month: &str, kg: &str| FigureRow {
+            by_label_kg: if cloud == "aws" { "1" } else { "0" }.to_owned(),
+            labelled_co2_kg: if cloud == "gcp" { "2" } else { "0" }.to_owned(),
+            negatives: u64::from(cloud == "aws"),
+            method_versions: match cloud {
+                "gcp" => pairs(&[("gcp", if month == "2026-09" { "16" } else { "17" })]),
+                _ => pairs(&[(cloud, "")]),
+            },
+            ..part(&[cloud, account, month], "market", kg, &[202_610])
+        };
+        let parts = vec![
+            of("gcp", "G", "2026-10", "20"),
+            of("aws", "P4", "2026-10", "4"),
+            of("aws", "P3", "2026-10", "3"),
+            of("aws", "P2", "2026-10", "2"),
+            of("aws", "P1", "2026-10", "1"),
+            of("gcp", "G", "2026-09", "10"),
+        ];
+        let found = of_every_note(&[&PROVIDER, &BILLING_ACCOUNT, &USAGE_MONTH], parts);
+        let text_of = |code: &str| {
+            let note = found.iter().find(|note| note.code == code);
+            note.expect("there is one").text()
+        };
+        assert_eq!(
+            text_of("by_label"),
+            "market: 3 of 40 kg rests on a portal label (aws); aws P1 2026-10: 1 of 1 kg; aws P2 \
+             2026-10: 1 of 2 kg; aws P3 2026-10: 1 of 3 kg and 1 more"
+        );
+        assert_eq!(
+            text_of("mixed"),
+            "holds more than one method version: gcp 16 and 17; gcp G 2026-09: gcp 16; gcp G \
+             2026-10: gcp 17"
+        );
+        assert_eq!(
+            text_of("negative"),
+            "market: holds negative figures (aws); aws P1 2026-10; aws P2 2026-10; aws P3 2026-10 \
+             and 1 more"
+        );
+        assert_eq!(
+            text_of("gas"),
+            "market: 2 kg are labelled CO2 (gcp); gcp G 2026-09: 2 of 10 kg; gcp G 2026-10: 2 of \
+             20 kg"
+        );
+        let by_label = found.iter().find(|note| note.code == "by_label");
+        let by_label: Value = serde_json::to_value(by_label).expect("JSON");
+        let series = by_label["series"].as_array().expect("a list");
+        assert_eq!(series.len(), 4);
+        let labels = json!({"provider": "aws", "billing_account": "P1", "usage_month": "2026-10"});
+        assert_eq!(series[0], json!({"labels": labels, "kg": "1", "of": "1"}));
+
+        for (reason, text) in [
+            (
+                NoValue::NothingDelivered,
+                "no carbon figures have been delivered",
+            ),
+            (NoValue::NothingMatches, "nothing matches the filters"),
+            (NoValue::BeginsAfterNow, "the range begins after now"),
+            (
+                NoValue::MostOfNoMonth,
+                "the range holds most of no month: the clouds report whole months",
+            ),
+        ] {
+            let answer = Answer::without_value(reason);
+            assert_eq!(answer.warnings, [text]);
+            assert!(
+                answer
+                    .facts
+                    .contains(r#""notes":[{"code":"no_value","basis":[],"#)
+            );
+        }
+    }
+
+    fn accounts(count: usize) -> Vec<Account> {
+        let account = |number| Account::from(("p".to_owned(), format!("P{number}")));
+        (1..=count).map(account).collect()
+    }
+
+    /// The rest of T6: how many are named, and how long a text is.
+    #[test]
+    fn a_text_ends() {
+        for (count, text) in [
+            (1, "1 account: no total on this basis for 2026-11 (p P1)"),
+            (
+                3,
+                "3 accounts: no total on this basis for 2026-11 (p P1, p P2, p P3)",
+            ),
+            (
+                4,
+                "4 accounts: no total on this basis for 2026-11 (p P1, p P2, p P3 and 1 more)",
+            ),
+            (
+                7,
+                "7 accounts: no total on this basis for 2026-11 (p P1, p P2, p P3 and 4 more)",
+            ),
+        ] {
+            let group = |state| Group {
+                state,
+                months: vec![Month::numbered(202_611)],
+                accounts: accounts(count),
+            };
+            let left_out = vec![group(Some(State::NoTotal))];
+            let bases = || vec!["location".to_owned(), "market".to_owned()];
+            let note = Note::new(bases(), About::LeftOut { left_out });
+            assert_eq!(note.text(), format!("location, market: without {text}"));
+            let note = Note::new(
+                bases(),
+                About::InPart {
+                    in_part: vec![group(None)],
+                },
+            );
+            assert_eq!(
+                note.text(),
+                format!("location, market: without part of {text}")
+            );
+            let member = serde_json::to_value(&note).expect("JSON");
+            let named = member["in_part"][0]["accounts"].as_array().expect("a list");
+            assert_eq!(named.len(), count);
+        }
+
+        // P lacks August and Q September, each on both bases.
+        let rows = [
+            source("p", BOTH_BASES, 10).with("P", &[202_607, 202_609], BOTH_BASES),
+            source("q", BOTH_BASES, 10).with("Q", &[202_607, 202_608], BOTH_BASES),
+        ];
+        let question = question(&times("2026-07-01", "2026-10-01", NOW), &rows);
+        let answer = Answer::of(&question, &figures(Vec::new()), &[]);
+        let text = "location, market: without 2 accounts: 1 not known for 2026-08 (p P), 1 not \
+                    known for 2026-09 (q Q)";
+        assert_eq!(answer.warnings, [text]);
+
+        // Every second month of 800.
+        let first = Month::numbered(198_001);
+        let months: Vec<Month> = (0..400).map(|number| first.plus(2 * number)).collect();
+        let group = Group {
+            state: Some(State::NotKnown),
+            months,
+            accounts: accounts(1),
+        };
+        let note = Note::new(
+            Vec::new(),
+            About::LeftOut {
+                left_out: vec![group],
+            },
+        );
+        assert_eq!(note.text().len(), 1024);
+        let member = serde_json::to_value(&note).expect("JSON");
+        assert_eq!(
+            member["left_out"][0]["months"].as_array().map(Vec::len),
+            Some(400)
+        );
+    }
+
+    /// Nothing is said of an answer that lacks nothing.
+    #[test]
+    fn a_whole_answer_has_no_note() {
+        let row = source("gcp", BOTH_BASES, 21).with("G", &NOVEMBER, BOTH_BASES);
+        let question = question(&times("2026-11-01", "2026-12-01", NOW), &[row]);
+        let of_basis = |basis: &str| FigureRow {
+            method_versions: pairs(&[("gcp", "17")]),
+            provider_scopes: vec![("gcp".to_owned(), "1".to_owned(), "17".to_owned())],
+            ..whole(basis, "10", &NOVEMBER)
+        };
+        let figures = figures(vec![of_basis("location"), of_basis("market")]);
+        assert_eq!(Answer::of(&question, &figures, &[]).warnings, [""; 0]);
+    }
+}

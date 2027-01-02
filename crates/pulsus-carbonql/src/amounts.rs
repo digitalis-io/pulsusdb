@@ -23,7 +23,7 @@ pub(crate) const MEASURE: &str = "emissions";
 const TOTAL: &str = "total";
 const SCOPES: [&str; 4] = ["1", "2", "3", TOTAL];
 /// The scope of what a total has beside the scopes that are given.
-const NOT_SPLIT: &str = "not_split";
+pub(crate) const NOT_SPLIT: &str = "not_split";
 
 /// Each unit: its name, the gas it is of, and its kilograms as a power of
 /// ten.
@@ -199,6 +199,7 @@ impl Publishes {
         }
         let first = &sent[0];
         let (gas, scope) = (first.gas, first.scope);
+        // One that no row may have tells nothing of the order of the rows.
         let one_scope = scope.filter(|_| sent.iter().all(|amount| amount.scope == scope));
         let amounts: Option<Vec<Amount>> = sent.into_iter().map(SentAmount::complete).collect();
         let (Some(amounts), Some(gas), Some(scope), true) = (amounts, gas, scope, is_good) else {
