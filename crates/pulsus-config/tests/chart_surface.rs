@@ -269,6 +269,9 @@ const README_WORD_DEFAULTS: &[(&str, &str)] = &[
     // Issue #1043: without them the schema has no cost table.
     ("initJob.costRetentionMonths", "unset"),
     ("initJob.costRevisionRetentionDays", "unset"),
+    // Issue #1146: nor a carbon table.
+    ("initJob.carbonRetentionMonths", "unset"),
+    ("initJob.carbonRevisionRetentionDays", "unset"),
 ];
 
 /// The chart README's "Values reference" table and `values.yaml`, both ways:
