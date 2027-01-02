@@ -209,7 +209,7 @@ mod corpus {
         let args: Vec<String> = function
             .arg_types
             .iter()
-            .map(|t| match t.as_str() {
+            .map(|argument_type| match argument_type.as_str() {
                 "vector" => M.to_string(),
                 "matrix" => matrix_arg.to_string(),
                 other => literal(other),
@@ -220,8 +220,9 @@ mod corpus {
 
     /// How many chains a call over a plain selector predicts: one per
     /// vector or matrix slot, because each takes its own selector.
-    fn vector_slots(f: &Function) -> usize {
-        f.arg_types
+    fn vector_slots(function: &Function) -> usize {
+        function
+            .arg_types
             .iter()
             .filter(|t| t.as_str() == "vector" || t.as_str() == "matrix")
             .count()
@@ -265,11 +266,11 @@ mod corpus {
         let mut out = Vec::new();
 
         // 89 — every registry function over a plain selector.
-        for f in &reg.functions {
+        for function in &reg.functions {
             out.push(Entry {
                 family: Family::FunctionPlain,
-                query: call(f, &format!("{M}[5m]")),
-                expect_chains: Some(vector_slots(f)),
+                query: call(function, &format!("{M}[5m]")),
+                expect_chains: Some(vector_slots(function)),
             });
         }
 
@@ -306,7 +307,7 @@ mod corpus {
                     .arg_types
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| match t.as_str() {
+                    .map(|(i, argument_type)| match argument_type.as_str() {
                         "vector" => M.to_string(),
                         "matrix" => format!("{M}[5m]"),
                         "scalar" if i == chosen => format!("scalar({M2})"),
@@ -381,10 +382,10 @@ mod corpus {
 
         // 21 — the named boundary shapes. Their own rows assert what each
         // one carries; here they make no count prediction of their own.
-        for q in named_shapes() {
+        for query in named_shapes() {
             out.push(Entry {
                 family: Family::Named,
-                query: q,
+                query,
                 expect_chains: None,
             });
         }
@@ -458,9 +459,9 @@ mod walker {
     /// selector that is already the node's own argument. `Info`'s IS:
     /// the synthetic metadata selector is a list entry that appears
     /// nowhere in the tree.
-    fn own_entries(e: &PlanExpr) -> BTreeSet<SelectorId> {
+    fn own_entries(expr: &PlanExpr) -> BTreeSet<SelectorId> {
         let mut out = BTreeSet::new();
-        match e {
+        match expr {
             PlanExpr::Selector(id) => {
                 out.insert(*id);
             }
@@ -552,8 +553,8 @@ mod walker {
 
     /// The link a node becomes, or `None` for the five variants that are
     /// on no chain. **No default arm.**
-    fn link_name(e: &PlanExpr) -> Option<String> {
-        Some(match e {
+    fn link_name(expr: &PlanExpr) -> Option<String> {
+        Some(match expr {
             PlanExpr::RangeVector { .. } => "RangeVector".to_string(),
             PlanExpr::RangeFn { func, .. } => format!("RangeFn({})", range_fn(*func)),
             PlanExpr::OverTime { func, .. } => format!("OverTime({})", over_time(*func)),
@@ -591,8 +592,8 @@ mod walker {
         })
     }
 
-    fn range_fn(f: RangeFn) -> &'static str {
-        match f {
+    fn range_fn(function: RangeFn) -> &'static str {
+        match function {
             RangeFn::Rate => "rate",
             RangeFn::Irate => "irate",
             RangeFn::Increase => "increase",
@@ -600,8 +601,8 @@ mod walker {
         }
     }
 
-    fn over_time(f: OverTimeFn) -> &'static str {
-        match f {
+    fn over_time(function: OverTimeFn) -> &'static str {
+        match function {
             OverTimeFn::Avg => "avg",
             OverTimeFn::Min => "min",
             OverTimeFn::Max => "max",
@@ -624,16 +625,16 @@ mod walker {
         }
     }
 
-    fn over_time_param(f: OverTimeParamFn) -> &'static str {
-        match f {
+    fn over_time_param(function: OverTimeParamFn) -> &'static str {
+        match function {
             OverTimeParamFn::Quantile => "quantile",
             OverTimeParamFn::PredictLinear => "predict_linear",
             OverTimeParamFn::DoubleExpSmoothing => "double_exponential_smoothing",
         }
     }
 
-    fn hist_accessor(f: HistogramAccessorFn) -> &'static str {
-        match f {
+    fn hist_accessor(function: HistogramAccessorFn) -> &'static str {
+        match function {
             HistogramAccessorFn::Count => "count",
             HistogramAccessorFn::Sum => "sum",
             HistogramAccessorFn::Avg => "avg",
@@ -688,8 +689,8 @@ mod walker {
         }
     }
 
-    fn math_fn(f: MathFn) -> &'static str {
-        match f {
+    fn math_fn(function: MathFn) -> &'static str {
+        match function {
             MathFn::Abs => "abs",
             MathFn::Ceil => "ceil",
             MathFn::Floor => "floor",
@@ -720,16 +721,16 @@ mod walker {
         }
     }
 
-    fn scalar_fn(f: ScalarFn) -> &'static str {
-        match f {
+    fn scalar_fn(function: ScalarFn) -> &'static str {
+        match function {
             ScalarFn::Pi => "pi",
             ScalarFn::MaxOf => "max_of",
             ScalarFn::MinOf => "min_of",
         }
     }
 
-    fn date_fn(f: DateFn) -> &'static str {
-        match f {
+    fn date_fn(function: DateFn) -> &'static str {
+        match function {
             DateFn::Year => "year",
             DateFn::Month => "month",
             DateFn::DayOfMonth => "day_of_month",
@@ -923,11 +924,11 @@ fn every_chain_is_one_selector_list_entry() {
                 entry.query
             );
         }
-        if let Some(n) = entry.expect_chains {
+        if let Some(predicted) = entry.expect_chains {
             assert_eq!(
                 chains.len(),
-                n,
-                "{}: the family predicts {n} chains",
+                predicted,
+                "{}: the family predicts {predicted} chains",
                 entry.query
             );
         }
@@ -987,27 +988,31 @@ fn links(chains: &[(SelectorId, Vec<String>)], i: usize) -> Vec<&str> {
 /// Criterion 3: **each selector-rooted stack becomes exactly one chain.**
 #[test]
 fn a_two_selector_expression_yields_one_chain_per_selector() {
-    let c = chains_of(&format!("rate({M}[5m]) / on (instance) rate({M2}[5m])"));
-    assert_eq!(c.len(), 2);
-    assert_eq!(links(&c, 0), ["Select(0)", "RangeFn(rate)"]);
-    assert_eq!(links(&c, 1), ["Select(1)", "RangeFn(rate)"]);
+    let chains = chains_of(&format!("rate({M}[5m]) / on (instance) rate({M2}[5m])"));
+    assert_eq!(chains.len(), 2);
+    assert_eq!(links(&chains, 0), ["Select(0)", "RangeFn(rate)"]);
+    assert_eq!(links(&chains, 1), ["Select(1)", "RangeFn(rate)"]);
 
-    let c = chains_of(&format!("sum by (status) (rate({M}[5m]))"));
-    assert_eq!(c.len(), 1);
+    let chains = chains_of(&format!("sum by (status) (rate({M}[5m]))"));
+    assert_eq!(chains.len(), 1);
     assert_eq!(
-        links(&c, 0),
+        links(&chains, 0),
         ["Select(0)", "RangeFn(rate)", "Aggregate(sum)"]
     );
 
-    let c = chains_of(&format!("{M} * 100"));
-    assert_eq!(c.len(), 1);
-    assert_eq!(links(&c, 0), ["Select(0)", "Binary(mul)"]);
+    let chains = chains_of(&format!("{M} * 100"));
+    assert_eq!(chains.len(), 1);
+    assert_eq!(links(&chains, 0), ["Select(0)", "Binary(mul)"]);
 
     // One metric written twice is TWO entries, not one.
-    let c = chains_of(&format!("{M} / {M}"));
-    assert_eq!(c.len(), 2, "two occurrences of one metric are two entries");
-    assert_eq!(links(&c, 0), ["Select(0)"]);
-    assert_eq!(links(&c, 1), ["Select(1)"]);
+    let chains = chains_of(&format!("{M} / {M}"));
+    assert_eq!(
+        chains.len(),
+        2,
+        "two occurrences of one metric are two entries"
+    );
+    assert_eq!(links(&chains, 0), ["Select(0)"]);
+    assert_eq!(links(&chains, 1), ["Select(1)"]);
 }
 
 /// The metadata join is two chains of one link each: `info` always
@@ -1023,10 +1028,10 @@ fn a_two_selector_expression_yields_one_chain_per_selector() {
 /// reddens.
 #[test]
 fn the_metadata_join_yields_two_chains_of_one_link() {
-    let c = chains_of(&format!("info({M})"));
-    assert_eq!(c.len(), 2);
-    assert_eq!(links(&c, 0), ["Select(0)"]);
-    assert_eq!(links(&c, 1), ["Select(1)"]);
+    let chains = chains_of(&format!("info({M})"));
+    assert_eq!(chains.len(), 2);
+    assert_eq!(links(&chains, 0), ["Select(0)"]);
+    assert_eq!(links(&chains, 1), ["Select(1)"]);
 
     let chains = chains_of(&format!("abs(info({M}))"));
     assert_eq!(chains.len(), 2, "the join still consumes both entries");
@@ -1073,9 +1078,9 @@ fn every_aggregation_operator_is_one_chain_with_an_aggregate_link() {
         .collect();
     assert_eq!(rows.len(), 14, "the registry's own operator count");
     for row in &rows {
-        let c = chains_of(&row.query);
-        assert_eq!(c.len(), 1, "{}", row.query);
-        let last = c[0].1.last().expect("a link above the source").clone();
+        let chains = chains_of(&row.query);
+        assert_eq!(chains.len(), 1, "{}", row.query);
+        let last = chains[0].1.last().expect("a link above the source").clone();
         assert!(
             last.starts_with("Aggregate(") || last == "CountValues",
             "{}: the last link is {last}",
@@ -1093,10 +1098,10 @@ fn every_operator_over_two_selectors_is_on_no_chain() {
         .collect();
     assert_eq!(rows.len(), 18);
     for row in &rows {
-        let c = chains_of(&row.query);
-        assert_eq!(c.len(), 2, "{}", row.query);
-        assert_eq!(links(&c, 0), ["Select(0)"], "{}", row.query);
-        assert_eq!(links(&c, 1), ["Select(1)"], "{}", row.query);
+        let chains = chains_of(&row.query);
+        assert_eq!(chains.len(), 2, "{}", row.query);
+        assert_eq!(links(&chains, 0), ["Select(0)"], "{}", row.query);
+        assert_eq!(links(&chains, 1), ["Select(1)"], "{}", row.query);
     }
 }
 
@@ -1111,9 +1116,9 @@ fn every_operator_over_one_selector_is_on_its_chain() {
         .collect();
     assert_eq!(rows.len(), 18);
     for row in &rows {
-        let c = chains_of(&row.query);
-        assert_eq!(c.len(), 1, "{}", row.query);
-        let last = c[0].1.last().expect("a link above the source").clone();
+        let chains = chains_of(&row.query);
+        assert_eq!(chains.len(), 1, "{}", row.query);
+        let last = chains[0].1.last().expect("a link above the source").clone();
         assert!(
             last.starts_with("Binary(") || last.starts_with("SetOp("),
             "{}: the last link is {last}",
@@ -1133,10 +1138,10 @@ fn every_operator_over_one_metric_twice_is_two_chains() {
         .collect();
     assert_eq!(rows.len(), 18);
     for row in &rows {
-        let c = chains_of(&row.query);
-        assert_eq!(c.len(), 2, "{}", row.query);
-        assert_eq!(links(&c, 0), ["Select(0)"], "{}", row.query);
-        assert_eq!(links(&c, 1), ["Select(1)"], "{}", row.query);
+        let chains = chains_of(&row.query);
+        assert_eq!(chains.len(), 2, "{}", row.query);
+        assert_eq!(links(&chains, 0), ["Select(0)"], "{}", row.query);
+        assert_eq!(links(&chains, 1), ["Select(1)"], "{}", row.query);
     }
 }
 
@@ -1162,11 +1167,11 @@ fn an_aggregate_whose_parameter_bears_a_selector_is_on_no_chain() {
         // entries, still no aggregate link.
         format!("topk(scalar({M}), {M})"),
     ] {
-        let c = chains_of(&query);
-        assert_eq!(c.len(), 2, "{query}");
-        assert_eq!(links(&c, 0), ["Select(0)", "ScalarOf"], "{query}");
-        assert_eq!(links(&c, 1), ["Select(1)"], "{query}");
-        for (i, (_, names)) in c.iter().enumerate() {
+        let chains = chains_of(&query);
+        assert_eq!(chains.len(), 2, "{query}");
+        assert_eq!(links(&chains, 0), ["Select(0)", "ScalarOf"], "{query}");
+        assert_eq!(links(&chains, 1), ["Select(1)"], "{query}");
+        for (i, (_, names)) in chains.iter().enumerate() {
             assert!(
                 !names.iter().any(|n| n.starts_with("Aggregate(")),
                 "{query}: chain {i} carries an aggregate link: {names:?}"
@@ -1209,11 +1214,11 @@ fn no_ancestor_of_an_off_chain_node_is_on_a_chain() {
         ),
     ];
     assert_eq!(rows.len(), 6);
-    for (q, expected) in rows {
-        let c = chains_of(&q);
-        assert_eq!(c.len(), expected.len(), "{q}: chain count");
+    for (query, expected) in rows {
+        let chains = chains_of(&query);
+        assert_eq!(chains.len(), expected.len(), "{query}: chain count");
         for (i, want) in expected.iter().enumerate() {
-            assert_eq!(&links(&c, i), want, "{q}: chain {i}");
+            assert_eq!(&links(&chains, i), want, "{query}: chain {i}");
         }
     }
 }
@@ -1259,10 +1264,10 @@ fn a_subquery_source_keeps_every_link_above_it() {
         (format!("rate({M}[5m])"), vec!["Select(0)", "RangeFn(rate)"]),
     ];
     assert_eq!(rows.len(), 7);
-    for (q, want) in rows {
-        let c = chains_of(&q);
-        assert_eq!(c.len(), 1, "{q}: one chain");
-        assert_eq!(links(&c, 0), want, "{q}");
+    for (query, want) in rows {
+        let c = chains_of(&query);
+        assert_eq!(c.len(), 1, "{query}: one chain");
+        assert_eq!(links(&c, 0), want, "{query}");
     }
 }
 
