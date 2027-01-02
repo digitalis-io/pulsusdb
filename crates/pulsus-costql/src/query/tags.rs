@@ -82,7 +82,12 @@ impl Read {
         };
         let said = (keys + plain > 0).then_some(SAID_OF_RAW.to_owned());
         let fold = (plain > 0 || labels).then_some(FOLD.to_owned());
-        said.into_iter().chain((0..keys).map(of_key)).collect()
+        said.into_iter()
+            .chain((0..keys).map(of_key))
+            .chain(fold)
+            .chain((0..plain).map(of_plain))
+            .chain(labels.then(label_of))
+            .collect()
     }
 }
 

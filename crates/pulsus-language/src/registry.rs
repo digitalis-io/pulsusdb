@@ -100,8 +100,9 @@ pub const PLAIN: &str = "^[a-z][a-z0-9_]*$";
 
 /// Whether `label` has the form of [`PLAIN`].
 pub fn is_plain(label: &str) -> bool {
-    let _ = label;
-    false
+    static IS_PLAIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(PLAIN).expect("the pattern is valid"));
+    IS_PLAIN.is_match(label)
 }
 
 impl<Value> Label<Value> {

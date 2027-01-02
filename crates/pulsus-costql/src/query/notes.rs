@@ -177,8 +177,23 @@ pub fn read_as_tags<'a>(
     question: &Question,
     rows: impl Iterator<Item = &'a [String]> + Clone,
 ) -> Vec<String> {
-    let _ = (question, rows);
-    Vec::new()
+    let is_plain = |named: &&NamedLabel| named.label.value.source == Of::Tag(TagPart::Plain);
+    let grouped = question.labels.iter().zip(0..);
+    let grouped = grouped.map(|(named, at): (_, usize)| (named, Some(at)));
+    let filtered = question.filters.iter().map(|(named, ..)| (named, None));
+    let mut names = BTreeSet::new();
+    let without = grouped.chain(filtered).filter(|(named, at)| {
+        is_plain(named)
+            && names.insert(&named.name)
+            && rows.clone().all(|row| {
+                at.and_then(|at| row.get(at))
+                    .is_some_and(|value| value == UNTAGGED)
+            })
+    });
+    let told = without.map(|(NamedLabel { name, .. }, _)| {
+        format!("{name} is read as a tag; this answer has no value for it other than {UNTAGGED}")
+    });
+    told.collect()
 }
 
 /// What the member holds for whole bills, in this order.

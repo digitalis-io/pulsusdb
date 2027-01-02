@@ -1696,7 +1696,7 @@ An info names the months, as `whole bills counted: 2026-10, 2026-11, 2026-12 (op
 | In an answer | Labels |
 |---|---|
 | Without `sum by` | `provider`, `billing_account`, `sub_account`, `region`, `service_category`, `cloud_service`, `charge_category`, `resource_id` |
-| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type`, `sub_account_name`, `"focus:BillingAccountName"`, `"focus:ResourceName"`, `"focus:CommitmentDiscountName"`, `"focus:ChargeDescription"`, `"tag:<key>"`, `"tag_type:<key>"`, `"tag_state:<key>"` |
+| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type`, `sub_account_name`, `"focus:BillingAccountName"`, `"focus:ResourceName"`, `"focus:CommitmentDiscountName"`, `"focus:ChargeDescription"`, `"tag:<key>"`, `"tag_type:<key>"`, `"tag_state:<key>"`, and each tag by its plain label, as `team` |
 | When `sum by` names it, for `costql:invoice` only | `billing_month` |
 | Always | `currency`, `billing_currency`, `cost_basis`, `cost_origin`, `cost_kind` |
 
@@ -1732,12 +1732,42 @@ Untagged amounts stand in lines of their own, so every charge is in one of the l
 - An answer without an `(untagged)` line in a currency has no untagged amount for the filters, the cost name and the time asked. PulsusDB makes no such line up. An amount that cannot be given is in `cost.unknown`. The warnings name the gaps that PulsusDB knows of; without one, a charge can still be missing.
 - A tag and a name are shown as the bill has them. Keep people's names and addresses out of tags, and decide who may open the dashboards.
 
+**Tags as plain labels.** A dashboard has one filter for all its panels: `team="data"`. Metrics carry the label `team`, and a cost has it too, from the tag of that key:
+
+```promql
+sum by (team) (sum_over_time(costql:effective[$__range]))
+```
+
+| `team` | Value |
+|---|---|
+| `(untagged)` | GBP `85.00` |
+| `data` | GBP `120.00` |
+| `data` | USD `30.50` |
+| `pay` | GBP `180.00` |
+
+The plain label of a tag is its key in small letters, with `_` for every other character, as keys with dots and dashes become labels when metrics come over OTLP:
+
+| Key in the bill | Plain label |
+|---|---|
+| `team`, `Team`, `TEAM` | `team` |
+| `cost-center`, `Cost Center`, `cost_center` | `cost_center` |
+| `CostCenter` | `costcenter` |
+| `app.kubernetes.io/name` | `app_kubernetes_io_name` |
+| `Region`, `billing_month` | None: a label of a cost name comes first. `"tag:Region"` |
+| `123456789/env`, `_x` | None: it would not begin with a letter. `"tag:123456789/env"` |
+| A key with a letter such as `é` | None. `"tag:équipe"` |
+
+- **Each charge has a value.** One without a text has `(untagged)`: no tag, an empty one, a null, an object or a list, or a bill without tags. `"tag_state:team"` tells these apart.
+- **If a charge has several such keys**, the first by its bytes that has a text counts: `Team` before `team`.
+- **A filter holds as for a metric.** `{team!="pay"}` keeps the untagged, which `{"tag:team"!="pay"}` leaves out. `{team="(untagged)"}` asks for them alone. `{team=""}` matches nothing.
+- **A mistyped label is read as a tag**, since only the bills know which tags there are. `sum by (regoin) (…)` gives one line for each currency, `(untagged)`, and an info says `regoin is read as a tag; this answer has no value for it other than (untagged)`. `{job="api"}`, from a filter for the metrics beside it, gives an empty answer with the same info. The info tells of this answer: another filter can be why.
+
 **What is answered.** `sum_over_time` of a cost name over a range, by itself or in one `sum`, `sum by` or `sum without`. Everything else is refused, never answered in part:
 
 | Asked | HTTP | `errorType` | `error` |
 |---|---|---|---|
 | `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective, costql:list, costql:contracted, costql:invoice` |
-| `sum by (service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: service is not a label of a cost name; these are: …` |
+| `sum by (Service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: Service is not a label of a cost name; these are: … and each tag by its key in small letters, such as team or cost_center` |
 | `costql:effective` without a range | `400` | `bad_data` | `INVALID_CONTEXT: costql:effective is read over a range: sum_over_time(costql:effective[$__range])` |
 | A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter`; of `costql:invoice`, `… picks the bills; …` |
 | `costql:invoice` on `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: costql:invoice is not available over time on this server yet; ask for one figure, or sum by (billing_month)` |
@@ -1759,15 +1789,16 @@ The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is n
 
 | A dashboard asks | It is shown |
 |---|---|
-| `/label/__name__/values` | The cost names beside the metrics. With filters on labels, those names that have all of these labels; no bill is read, so such a name can have no such charge |
-| `/labels?match[]={__name__="costql:effective"}` | Every label that the name can be grouped by, whether or not a charge has a value for it, and each tag key as `tag:<key>`. `tag_type:<key>` and `tag_state:<key>` are not listed, and have values |
+| `/label/__name__/values` | The cost names beside the metrics. With filters on labels, those names that have all of these labels, and any plain label can be a tag; no bill is read, so such a name can have no such charge |
+| `/labels?match[]={__name__="costql:effective"}` | Every label that the name can be grouped by, whether or not a charge has a value for it, and each tag once: by its plain label, or as `tag:<key>` if it has none. Where a tag has a plain label, `tag:<key>` is not listed and has values; so have `tag_type:<key>` and `tag_state:<key>` |
 | `/label/U__tag_3a_team/values` with the same `match[]` | The values of the charges that pass the filters. `(untagged)` is not one: it stands for a charge without the tag |
+| `/label/team/values` with the same `match[]` | The same, and `(untagged)` if a charge has no value for it. If no list of the request found another value, `(untagged)` is left out |
 | `/series?match[]=costql:effective` | The groups of charges that `costql:effective` has without `sum by` |
 | `/metadata` | What each name is, and how to ask it |
 
 - **A pattern means a cost name if it has the text `costql:`**, as `{__name__=~"costql:effective|up"}`; only in the list of names does it need no such text. So `{__name__=~".+"}` on `/labels` reads no bill.
 - **The time.** A list looks at the range, and at least at the 31 days before its end: bills come a day late, and a dashboard often shows the last hours. So what it offers can have no cost in the time shown. For `costql:invoice` it is the charges of every bill whose period meets that time. Without `start` and `end` all bills are read.
-- **A label that a cost name does not have**, as `job="api"`, or a date in a filter finds nothing and is no error, since a dashboard sends one filter for all its panels.
+- **A filter for the metrics beside it**, as `job="api"`, is read as a tag: as a rule it finds no charge, and is no error. Nor is a date in a filter, or a label that a cost name cannot have, as `Job`: these read no bill.
 - **How many.** More than `PULSUS_COST_MAX_SERIES` entries of the bills are cut, then `limit` cuts the whole; either gives the warning of §3.3, which a dashboard may not show. Type a part of a value to find the others.
 - **A request parameter that begins with `cost_`** is refused where a list reads bills, as in a query.
 - **Errors** are those of a query. A list says nothing of how far a source has reported: a value that is missing can still come with a later bill.

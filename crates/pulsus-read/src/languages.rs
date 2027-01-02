@@ -258,8 +258,10 @@ pub fn returned<Entry: Ord>(
         let entries: BTreeSet<Entry> = entries.into_iter().take(most).collect();
         (entries, is_cut)
     };
-    let of_bills: BTreeSet<Entry> = of_bills.into_iter().flatten().collect();
-    let _ = alone;
+    let mut of_bills: BTreeSet<Entry> = of_bills.into_iter().flatten().collect();
+    if of_bills.iter().all(|entry| Some(entry) == alone.as_ref()) {
+        of_bills.clear();
+    }
     let (mut entries, is_cut) = in_order(of_bills, cap);
     entries.extend(of_metrics);
     let (entries, is_cut_again) = in_order(entries, limit.unwrap_or(usize::MAX));
