@@ -81,6 +81,7 @@ pulsusdb/
 │   ├── pulsus-catalogue/      # small tables whose every row is written once: the claim, and when two bodies are the same
 │   ├── pulsus-delivery/       # how data is registered, sent in parts, checked and published, whatever it is
 │   ├── pulsus-costql/         # CostQL: FOCUS columns, bills, what a bill decides of its delivery, and what a cost name asked through PromQL reads
+│   ├── pulsus-carbonql/       # CarbonQL's storage side: a row of emissions, its kilograms, and what emissions decide of their delivery
 │   └── pulsus-ruler/          # rule storage, evaluation loop, write-back
 └── docs/
 ```
@@ -214,13 +215,15 @@ Rule groups (`kind` = `logs` | `metrics`) live in a `rules` `ReplacingMergeTree`
 
 Retention is the TTL each table is created with in `schema/schema.sql`. `PULSUS_RETENTION_DAYS`, which `schema/schema.sh` requires and which has no default, sets the TTLs marked `R` in [configuration.md §7](configuration.md); a rollup level's is its `PULSUS_ROLLUP_RETENTION_DAYS` item, or `PULSUS_RETENTION_DAYS` when that is unset (`L`), the metric catalogue's the largest of `PULSUS_RETENTION_DAYS` and every level's item (`C`), and each landing table's its own hours (`H`). The binary reads `PULSUS_RETENTION_DAYS` back from the database. Each table's expiry is in that section. `PULSUS_STORAGE_POLICY` attaches a ClickHouse storage policy for hot/cold tiering.
 
-### 3.7 Bill sources (CostQL)
+### 3.7 Bills and emissions (CostQL, CarbonQL)
+
+What this section says of bills and of the `cost_` tables holds for emissions and the `carbon_` tables ([schemas.md §11](schemas.md)).
 
 `cost_sources` and `cost_manifests` hold one row a registration ([schemas.md §10](schemas.md)), built only when CostQL's two retention settings are given ([configuration.md §7](configuration.md)). A row is written once and stands for good. Several servers may be asked to register the same ID at the same moment, and an insert's answer may be lost, so `pulsus-catalogue` **claims** an ID (`crates/pulsus-catalogue/src/claim.rs`): it reads the ID's row from every server; finds none, inserts its own under a deduplication token that names the ID, of which ClickHouse stores the first alone; then reads until every server that answers holds one and the same row, and at least `CLICKHOUSE_INSERT_QUORUM` of them do. The row that stands decides the answer. After 10 s without that the answer is `503`, and the same request may be sent again.
 
 ---
 
-**Deliveries are one piece of code for every kind of data** (`crates/pulsus-delivery`, `crates/pulsus-write/src/ingest/delivery`, `crates/pulsus-server/src/delivery_api`), and it asks nowhere which kind it has. What a kind decides is the trait `DataKind` in `crates/pulsus-delivery/src/kind.rs`: its tables' names, its fields, its limits, what a later manifest has to keep, how a part is read, what is wrong with a whole delivery, which one may follow another, and the words of its log. Bills are the one kind so far (`crates/pulsus-costql/src/kind.rs`).
+**Deliveries are one piece of code for every kind of data** (`crates/pulsus-delivery`, `crates/pulsus-write/src/ingest/delivery`, `crates/pulsus-server/src/delivery_api`), and it asks nowhere which kind it has. What a kind decides is the trait `DataKind` in `crates/pulsus-delivery/src/kind.rs`: its tables' names, its fields, its limits, what a later manifest has to keep, how a part is read, what is wrong with a whole delivery, which one may follow another, and the words of its log. There are two kinds: bills (`crates/pulsus-costql/src/kind.rs`) and emissions (`crates/pulsus-carbonql/src/kind.rs`).
 
 **A bill arrives in parts.** Its create claims a row in `cost_imports`; each part then goes this way, never more than about a thousand lines in memory:
 

@@ -2993,3 +2993,157 @@ A part is refused in this order, after the first three rows above:
 | ClickHouse did not store the part, or not in time | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 
 After a commit, a part that is held is answered as before: `200` with the same SHA-256, `409` with another. A commit is also `409` `conflict` while parts are missing (§11.6). A replay of an import whose load never failed is `409` `conflict`, `VERSION_CONFLICT: import 40c8…-1 is validated; only a failed load can be replayed`, with its state.
+
+---
+
+## 12. Carbon API (CarbonQL)
+
+Issue #1146. A source of emissions is registered, and then delivers what a cloud provider says of one billing account's month: the kilograms of CO2e of each service and place. A month is created as an import, sent in parts, committed, checked and published, as a bill is (§11): from that moment it counts, in place of what the account's month was before. Asking for the figures is not built yet.
+
+```
+POST /api/v1/carbon/sources                                          register a source
+GET  /api/v1/carbon/sources                                          list the tenant's sources
+PUT  /api/v1/carbon/sources/{source_id}/manifests/{mapping_version}  register a manifest
+POST /api/v1/carbon/sources/{source_id}/imports                      create an import
+PUT  /api/v1/carbon/imports/{import_id}/parts/{part}                 send a part of it
+POST /api/v1/carbon/imports/{import_id}/commit                       say that it is whole
+GET  /api/v1/carbon/imports/{import_id}                              see how it stands
+POST /api/v1/carbon/imports/{import_id}/replay                       try again to publish it
+```
+
+They need CarbonQL's tables: set `PULSUS_CARBON_RETENTION_MONTHS` and `PULSUS_CARBON_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). All that §11 says of modes, tenants, bodies, repeats, errors and their order holds here too, with `CarbonQL` for `CostQL`; below is what differs.
+
+**Example.** Google's account `GB-1` for November 2026, as Google had it on 16 December at 06:00 UTC. The source is registered once, with its manifest:
+
+```
+POST /api/v1/carbon/sources                        {"source_id":"gcp-main"}                                              201
+PUT  /api/v1/carbon/sources/gcp-main/manifests/1
+  {"mapping_version":1,"provider":"gcp","unit":"billing_account",
+   "row_key":["sub_account_id","sub_account_number","cloud_service","place"],
+   "publishes":{"bases":["location","market"],"scopes_in":"one_row"}}                                                    201
+```
+
+Then the month:
+
+```
+POST /api/v1/carbon/sources/gcp-main/imports
+  {"delivery_id":"gcp-GB-1-2026-11-a","scope":["GB-1","2026-11"],"cloud_time":"2026-12-16T06:00:00Z","method_version":"17",
+   "mapping_version":1,"format":"ndjson","rows_per_part":100000,"part_count":1,"row_count":3,
+   "content_hash":"1aee646b741de88098845b2a2e0bba75358e051733a7ae32d345a053fa7cd56b"}                                    201
+PUT  /api/v1/carbon/imports/51ab6025a1e1221ed0e407e1c2dac019-1/parts/1    three rows, zipped                             200
+POST /api/v1/carbon/imports/51ab6025a1e1221ed0e407e1c2dac019-1/commit                                                    202
+GET  /api/v1/carbon/imports/51ab6025a1e1221ed0e407e1c2dac019-1                                                           200
+  {"import_id":"51ab6025a1e1221ed0e407e1c2dac019-1","state":"published","rows_per_part":100000,"parts_held":[1],"reason":null,
+   "active_sequence":[17,0,0,1797400800000,1],"failures":[],"failures_total":0,"replay_eligible":false}
+```
+
+| Row | `sub_account_id` | `cloud_service` | `place` | Scope 1, 2 location-based, 2 market-based, 3 | Google's totals, kg |
+|---|---|---|---|---|---|
+| 1 | `data` | `BigQuery` | `us-central1` | 2, 60, 0, 18 | 80, 20 |
+| 2 | `shop` | `Cloud Storage` | `europe-west1` | 1, 10, 2, 9 | 20, 12 |
+| 3 | `shop` | `Compute Engine` | `europe-west1` | 2, 100, 20, 38 | 140, 60 |
+
+November is now 240 kg location-based and 92 kg market-based. On 20 December Google corrects the month to 220 and 80 kg, and the source sends it under a new delivery ID: November is 220 and 80, and the first import is `superseded`.
+
+### 12.1 A source and its manifest
+
+A registration has `source_id` alone, by §11.1's rule.
+
+| Field of a manifest | Rule. All are required | In a later manifest |
+|---|---|---|
+| `mapping_version` | §11.3's | higher |
+| `provider` | at most 50 lowercase letters, digits and `_`, beginning with a letter | stays the same |
+| `unit` | a non-empty text: what the provider publishes as a whole, such as `billing_account` | stays the same |
+| `row_key` | one or more of `sub_account_id`, `sub_account_number`, `cloud_service_id`, `cloud_service`, `place`, `region`, `zone`, `country`, `resource_id`, `resource_group`, `resource_type`, `method_version`, `scope`, none twice: the fields that tell two rows apart. `scope` only with `"scopes_in":"rows"` | may change |
+| `publishes` | `bases`: the names of the provider's totals, such as `location` and `market`, one or more, none of `both`, `not_applicable`, `not_stated`. `scopes_in`: `one_row`, or `rows` where each scope has a row of its own | may change |
+| `published_by_day`, `service_match`, `left_out`, `limits`, `method_statements` | refused: not accepted yet | |
+
+Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, as in manifest 1; register a new source`. It is compared with the newest manifest that is registered, so send a source's first manifest and wait for its answer before the second: two sent at the same moment may both be registered although their provider or unit differ.
+
+**An account belongs to the source that publishes it first.** Another source's delivery of the same provider and account, for any month, is `409`, `quarantined`, `other_source`. PulsusDB's log names the source that has the account.
+
+### 12.2 `POST /api/v1/carbon/sources/{source_id}/imports`
+
+`delivery_id`, `mapping_version`, `row_count`, `part_count`, `validate_only` and `manifest` are §11.4's. The others:
+
+| Field | | Rule |
+|---|---|---|
+| `scope` | required | the account and the month, `["GB-1","2026-11"]` |
+| `cloud_time` | required | when the provider made these figures, in UTC, with at most three places after the second. Not before the month is over, and for a new delivery at most 5 minutes after PulsusDB's clock |
+| `method_version` | optional | the version of the provider's method, one to three whole numbers with or without a `v` before them: `17`, `v3.0.1`. Leave it out when the provider names none |
+| `format` | required | `ndjson` |
+| `rows_per_part` | required | 1 to 100000 |
+| `content_hash` | required | 64 lowercase hex digits: the SHA-256 of the digests of all rows in order. A row's digest is the 32 bytes of the SHA-256 of its line with the line feed; the last line counts as if it had one |
+| `read_at`, `accounts` | refused | not accepted yet |
+
+**One delivery has one method version.** Every row names the create's, letter by letter, or none where the create names none. A month that the provider calculated by two methods cannot be sent as one delivery.
+
+**Which delivery of a month counts.** PulsusDB makes the `sequence` of `method_version`, `cloud_time` and `mapping_version`; there is no such field to send. `v3.0.1` at the example's time and mapping version 1 is `[3,0,1,1797400800000,1]`; numbers that a version does not have are 0. The higher sequence is the later one, compared from the left, so deliveries can arrive in any order.
+
+| | Answer |
+|---|---|
+| Earlier than the month's published one, or under a mapping version below the source's newest | `409`, `quarantined`, `stale_sequence` |
+| As late as the published one, under another ID | `409`, `quarantined`, `sequence_conflict`. Where the sender's program has changed, raise `mapping_version` |
+| A delivery ID the source holds, with the same account, month, sequence and `content_hash` | `200`, the import as it stands |
+| The same ID with any of them changed | `409`, `import_id` `null`, `sequence_conflict` |
+| After `failed` with `checks` | send the mended rows under a new ID. `cloud_time` stays |
+
+- `cloud_time` is the provider's own: the last change of an export's partition, the time of an export run. Where the provider has none, take the moment before the first request for this account and month, never that of the sending: a reading that waited would count as newer. Two senders whose clocks differ by a minute can get two readings within that minute in the wrong order.
+- A month without emissions is a delivery with `row_count` and `part_count` 0 and the SHA-256 of nothing. It is 0 kg on each of the manifest's bases.
+- There is no field that says "a part of the month". A list of the ten largest items must not be sent: it would count as the whole month.
+- An import waits 24 hours for its commit, and is then `failed`, `expired`. Created again it is a new attempt: `201`, or `409` `stale_sequence` where a later delivery has been published since.
+
+### 12.3 `PUT /api/v1/carbon/imports/{import_id}/parts/{part}`
+
+The body is gzip, at most 256 MiB, and unfolds to at most 1 GiB: one JSON object a line, each at most 1 MiB. Over 256 MiB is `413`. `X-Pulsus-Part-SHA256` is that of the bytes as sent: zipped another way, a part that is held is `409`, so a sender skips those in `parts_held`. Parts of bills and of emissions share `PULSUS_DELIVERY_TENANT_PARTS`, `PULSUS_DELIVERY_SPOOL_BYTES` and the places of §11.6.
+
+An absent field and `null` are the same; an empty text is a fault.
+
+| Field of a row | | Rule |
+|---|---|---|
+| `provider`, `billing_account_id` | required | the manifest's provider; the scope's account |
+| `sub_account_id`, `sub_account_number`, `sub_account_name`, `cloud_service_id`, `cloud_service`, `place`, `method_name`, `gwp_set` | optional | text |
+| `place_level` | required | `zone`, `region`, `country`, `several_countries`, `global` or `not_given` |
+| `region`, `zone`, `resource_id`, `resource_group`, `resource_type` | optional | text without a capital letter; `region` and `zone` without a space |
+| `country` | optional | two capital letters |
+| `period_start`, `period_end` | required | days, `2026-11-01`, within the month. The end is not part of the period and may be the first day of the next month |
+| `method_version` | as the create | the create's |
+| `calculation`, `market_from`, `gwp_years` | optional | `modelled`, `power` or `spend`; `data`, `documents` or `label`; 20 or 100 |
+| `amounts` | required | one or more, below |
+| `delivered` | required | a JSON object: what else the provider gave. It is stored as it was sent |
+
+An amount has exactly `measure`, `emissions`; `scope`, `1`, `2`, `3` or `total`; `basis`, one of the manifest's, `both`, `not_applicable` or `not_stated`; `value`, a number as a text, `"0.029"` or `"1.5e-3"`; and `unit`, `kgCO2e`, `tCO2e`, `kgCO2` or `tCO2`. Scope and basis occur once at most, and all units of a row are of one gas. With `"scopes_in":"rows"` all amounts of a row have one scope, and none is `total`.
+
+Each amount is stored in kilograms, rounded half to even to 12 places. The provider's totals are not added to its scopes: where all three scopes are there, they are the total, and a difference is stored beside them; where some are missing, what is left of the provider's total is stored as an amount of the scope `not_split`.
+
+**The rows stand in rising order of their key, over all parts.** Compared field by field, in the order of `row_key`:
+
+| | Rule | In order |
+|---|---|---|
+| Not given against a text | not given is first | `null`, `"data"`, `"shop"` |
+| Two texts | by the bytes of their UTF-8 form, from the left; a text that begins another is before it | `"B"`, `"a"`, `"ab"`, `"z"`, `"é"` |
+| Never | a language's rules, upper as lower case, accents, numbers as numbers | `"10"` is before `"9"` |
+
+Compare the encoded bytes, nulls first, as BigQuery's `ORDER BY` does. JavaScript, Java and C# compare UTF-16, which differs beyond U+FFFF.
+
+### 12.4 Faults
+
+`column` is the path of the field, such as `amounts[2].unit`, and empty for the file; `row_ordinal` is the row's number in the whole delivery, and 0 for the file. An unknown name is cut after 100 characters.
+
+| `check` | Fault |
+|---|---|
+| `format` | the file is not gzip, is cut short, or has bytes after its end; a line is no JSON object, is empty, or has a name twice |
+| `too_large` | over 1 GiB unfolded, or a line over 1 MiB: the file is read no further. An amount over 26 whole digits |
+| `row_count` | another number of rows than this part has |
+| `unknown_field`, `not_null` | a name that is no field; a required field that is not given |
+| `value` | not what the field allows |
+| `not_in_delivery` | another provider, account or month than the delivery's |
+| `version_differs` | another method version than the create's, or none where it has one |
+| `amount_twice`, `one_gas`, `one_scope` | two amounts of one scope on one basis; units of two gases in one row; with `"scopes_in":"rows"`, a second scope or a `total` |
+| `row_repeated` | the row before it has the same key. `column` is `row_key` |
+| `row_order` | the row is below the one before it. `column` is the first key field that differs |
+| `content_hash` | the delivery as a whole: the hash is not the create's |
+
+Where the first row of a part is not above the last of the part before, the fault is found after the commit, and its `part` is `null`.
+
+The import's answer is §11.7's without `control_totals`, and has one more `reason`: `other_source` for a `quarantined` import (§12.1), with `active_sequence` `null`.
