@@ -250,10 +250,11 @@ impl MetricsEngine {
         facts: Option<&mut QueryFacts>,
     ) -> Result<(QueryResult, Annotations), ReadError> {
         let reading = Reading::new(self, explain);
+        let parameters = language.own(&self.sent_to_language.parameters);
         let asked = Asked {
             expr,
             plan: &planned.plan,
-            parameters: &self.sent_to_language.parameters,
+            parameters: &parameters,
             tenant: tenant.as_str(),
             now_ms: self.sent_to_language.now_ms,
             most_series: self.sent_to_language.most_series,

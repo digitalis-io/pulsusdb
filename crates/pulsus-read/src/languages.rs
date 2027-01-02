@@ -65,7 +65,8 @@ pub struct LanguageRequest {
 impl Language {
     /// Those of `parameters` that are this language's.
     pub fn own(&self, parameters: &[(String, String)]) -> Vec<(String, String)> {
-        parameters.to_vec()
+        let is_own = |(name, _): &&(String, String)| name.starts_with(self.parameters);
+        parameters.iter().filter(is_own).cloned().collect()
     }
 }
 
