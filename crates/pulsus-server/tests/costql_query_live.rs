@@ -368,14 +368,14 @@ async fn limits_and_refusals() {
 
     // The same for the bills in a range, when more of them have come since
     // the first statement.
-    let of_bills = async |name: &str, limit: Option<u64>| {
-        bills_come_meanwhile(port, &format!("pulsus_costql_query_rows_{name}_it"), limit).await
-    };
-    let (reply, rows) = of_bills("taken", None).await;
+    let taken = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_taken_it")).await;
+    let enough = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_enough_it")).await;
+    let fewer = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_fewer_it")).await;
+    let (reply, rows) = bills_come_meanwhile(port, taken, None).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
-    let (reply, _) = of_bills("enough", Some(rows)).await;
+    let (reply, _) = bills_come_meanwhile(port, enough, Some(rows)).await;
     assert_eq!(reply.status, 200, "{rows}: {}", reply.body);
-    let (reply, _) = of_bills("fewer", Some(rows - 1)).await;
+    let (reply, _) = bills_come_meanwhile(port, fewer, Some(rows - 1)).await;
     assert_refused(&reply, 422, "execution", &too_many_rows(rows - 1));
 
     let all_labels = path("sum_over_time(costql:effective[30d])", FIRST);
@@ -436,12 +436,11 @@ async fn limits_and_refusals() {
     assert_eq!(get(server.port, "t1", &path("up", FIRST)).status, 200);
 }
 
-/// Asks for bills of which none counts, in a new database, and stores 1,000
-/// publications before the second statement: the answer, and the rows that
-/// this statement has read if there is no `limit`.
-async fn bills_come_meanwhile(port: u16, name: &str, limit: Option<u64>) -> (Reply, u64) {
+/// Asks for bills of which none counts, in `database`, which is new, and
+/// stores 1,000 publications before the second statement: the answer, and the
+/// rows that this statement has read if there is no `limit`.
+async fn bills_come_meanwhile(port: u16, database: ScopedDb, limit: Option<u64>) -> (Reply, u64) {
     const BILLS: &str = "read bills_reported";
-    let database = ScopedDb::fresh(pulsus_testkit::test_db(name)).await;
     let database = database.with_cost_tables().await;
     let client = client(&database).await;
     let books = without_december();
@@ -2493,7 +2492,11 @@ async fn cost_by_tag() {
             .store(database.name(), &[&client], tenant.name, tenant.factor)
             .await;
     }
-    let server = spawn(31_640, &database);
+    let port: u16 = 31_640;
+    let port_of_t1: u16 = 31_642;
+    let port_of_all: u16 = 31_643;
+    let port_of_kinds: u16 = 31_645;
+    let server = spawn(port, &database);
     let mut requests = Vec::new();
     for asked in questions_of_tags() {
         let path = path(&asked.query, asked.times);
@@ -2517,8 +2520,8 @@ async fn cost_by_tag() {
     // Whose addresses are shown.
     let server_of_t1 = [("PULSUS_SHOW_PERSONAL_DATA", "t1")];
     let server_of_all = [("PULSUS_SHOW_PERSONAL_DATA", "*")];
-    let server_of_t1 = spawn_with(31_642, &database, &server_of_t1);
-    let server_of_all = spawn_with(31_643, &database, &server_of_all);
+    let server_of_t1 = spawn_with(port_of_t1, &database, &server_of_t1);
+    let server_of_all = spawn_with(port_of_all, &database, &server_of_all);
     for (port, shown) in [
         (server.port, &[][..]),
         (server_of_t1.port, &["t1"]),
@@ -2545,7 +2548,7 @@ async fn cost_by_tag() {
             .store(other.name(), &[&client], tenant.name, tenant.factor)
             .await;
     }
-    let server = spawn(31_645, &other);
+    let server = spawn(port_of_kinds, &other);
     for asked in questions_of_kinds() {
         for tenant in &TENANTS {
             let reply = get_of(server.port, tenant.name, &path(&asked.query, asked.times));
