@@ -33,7 +33,7 @@ const COLD_PROFILES: &str = "--@cold-profiles";
 
 /// The languages that have deliveries (issue #1146), as
 /// [`RenderCtx::languages`] names them.
-const LANGUAGES: [&str; 1] = ["cost"];
+const LANGUAGES: [&str; 2] = ["cost", "carbon"];
 
 /// `line` without the marker of `language`'s tables, `--@cost ` or
 /// `--@carbon `, the one space after it included. Such a line is kept when

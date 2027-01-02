@@ -250,6 +250,8 @@ These variables are read by `schema/schema.sh` alone. They are not configuration
 | `PULSUS_ROLLUP_HOT_DAYS` | unset: no level moves | each level's move age in days, one per level; refused when `PULSUS_COLD_VOLUME` is unset. Each a whole number from `1` to that level's retention (set and empty is refused as an empty item); the retention itself renders no move rule |
 | `PULSUS_COST_RETENTION_MONTHS` | unset: no cost table | the months the lines of a bill are kept (CostQL), a whole number from `1` to `1200`. Set together with the next one: with both the script builds CostQL's tables ([schemas.md §10](schemas.md)) and states the two values in `cost_sources`' comment; with neither it builds none, and the cost routes answer `503` ([api.md §11](api.md)); one alone is refused ([errors](#schemaschemash-errors)) |
 | `PULSUS_COST_REVISION_RETENTION_DAYS` | unset: no cost table | the days a bill's replaced versions are kept, a whole number from `1` to `36500` |
+| `PULSUS_CARBON_RETENTION_MONTHS` | unset: no carbon table | the months the rows of emissions are to be kept (CarbonQL), a whole number from `1` to `1200`. No published row is removed by it yet. Set together with the next one: with both the script builds CarbonQL's tables ([schemas.md §11](schemas.md)) and states the two values in `carbon_sources`' comment; with neither it builds none, and the carbon routes answer `503` ([api.md §12](api.md)); one alone is refused ([errors](#schemaschemash-errors)) |
+| `PULSUS_CARBON_REVISION_RETENTION_DAYS` | unset: no carbon table | the days replaced deliveries of emissions are to be kept, a whole number from `1` to `36500`. None is removed by it yet |
 
 **The binary reads the retention from the database.** At startup it reads the database comment and is not ready until the comment is exactly `retention_days=<N>`; its retry warning names the script. The trace read floor (a read that selects spans by a window reads no span that started `N` days or more before the request, [api.md](api.md) §4), the live-tail lower bound (`N` days and one more before the request) and `/api/v1/status/runtimeinfo`'s `storageRetention` all use that `N`. Changing retention is a rebuild with the script, which drops the database.
 
@@ -295,12 +297,13 @@ These variables are read by `schema/schema.sh` alone. They are not configuration
 
 With `PULSUS_COLD_VOLUME` set, a table of a Tiering family (below) also moves to the cold volume at its time column plus its family's `…_HOT_DAYS`; it is still removed at the time above. `profile_stacks` and `profile_locations` keep a row one day longer than a day table's rule, because a sample that names a stack can carry a timestamp after the stack's receive day ends.
 
-CostQL's claimed tables, `cost_sources`, `cost_manifests`, `cost_imports`, `cost_import_steps`, `cost_import_parts` and `cost_publications`, have no TTL: a row is written once and stands. Two others have one:
+CostQL's claimed tables, `cost_sources`, `cost_manifests`, `cost_imports`, `cost_import_steps`, `cost_import_parts` and `cost_publications`, have no TTL: a row is written once and stands. So do CarbonQL's, whose names begin with `carbon_`, and its `carbon_rows`. Three others have one:
 
 | Table | A row expires at | Dropped by | Partition |
 |---|---|---|---|
 | `focus_rows_CostAndUsage` | the start of the month of `BillingPeriodStart` + `PULSUS_COST_RETENTION_MONTHS` + 1 months | whole part | month of `BillingPeriodStart` |
 | `cost_import_digests` | `arrived_at` + 90 days | whole part | month of `arrived_at` |
+| `carbon_import_digests` | `arrived_at` + 90 days | whole part | month of `arrived_at` |
 
 An hour is in the server's time zone. `month` is the UTC month of the log lines a stream registration covers; `last_seen` is the latest sample instant a series registration carried; `last_start_ns` is, in `tag_names` and `tag_values`, the latest start of a span carrying the tag and, in `traces`, the latest start of the trace's spans. A row due at the end of a UTC day plus `R` outlives every part of a table partitioned by UTC day that holds the samples or spans it describes, so a registration or index row that was stored is never dropped while its data is stored. It does not make one exist: data can be stored without its registration — a push answered `500`, or `503` on [api.md §1.1](api.md)'s routes, after part of it was stored ([api.md §1.0](api.md)), or a stream whose registration its writer held while the tables lost it ([api.md §2.3](api.md)) — until a later push stores one. The landing tables' rows are read by nothing once their views have run, so their expiry deletes nothing a query reads. The metric catalogue keeps `C` days, so the same holds for a rollup level kept longer than raw.
 
@@ -354,7 +357,7 @@ Every server carries the policy, the same on every replica of every shard. For e
 
 ### `schema/schema.sh` errors
 
-Each is printed as `schema.sh: <message>` on standard error, and the script exits with the code shown. Rows 3 to 44 are the settings, checked in this order before the server is contacted, the first that fails reported. `<what>` is `database`, `cluster`, `dist_suffix` or `storage_policy` in row 3 and the variable's name in rows 6, 7 and 24 to 26; `<1>` is the argument in row 2, the first level in row 15, and `PULSUS_ROLLUP_RETENTION_DAYS` or `PULSUS_ROLLUP_HOT_DAYS` in rows 27 and 28; other `<…>` are values. Rows 46 to 48 print the statement or the server's answer after them.
+Each is printed as `schema.sh: <message>` on standard error, and the script exits with the code shown. Rows 3 to 44 are the settings, checked in this order before the server is contacted, the first that fails reported. `<what>` is `database`, `cluster`, `dist_suffix` or `storage_policy` in row 3 and the variable's name in rows 6, 7 and 24 to 26; `<1>` is the argument in row 2, the first level in row 15, and `PULSUS_ROLLUP_RETENTION_DAYS` or `PULSUS_ROLLUP_HOT_DAYS` in rows 27 and 28; `<months_name>` and `<days_name>` in rows 42 to 44 are the two retention settings of CostQL or of CarbonQL; other `<…>` are values. Rows 46 to 48 print the statement or the server's answer after them.
 
 | # | Message | Exit |
 |---|---|---|
@@ -399,9 +402,9 @@ Each is printed as `schema.sh: <message>` on standard error, and the script exit
 | 39 | `PULSUS_TRACEQL_INDEXED_ATTRIBUTES: <item>: the key is longer than 128 bytes` | 2 |
 | 40 | `PULSUS_TRACEQL_INDEXED_ATTRIBUTES: <item> is listed twice` | 2 |
 | 41 | `PULSUS_TRACEQL_INDEXED_ATTRIBUTES: names more than 16 attributes` | 2 |
-| 42 | `PULSUS_COST_RETENTION_MONTHS and PULSUS_COST_REVISION_RETENTION_DAYS are set together or not at all` | 2 |
-| 43 | `PULSUS_COST_RETENTION_MONTHS must be a whole number of months from 1 to 1200: <cost_months>` | 2 |
-| 44 | `PULSUS_COST_REVISION_RETENTION_DAYS must be a whole number of days from 1 to 36500: <cost_revision_days>` | 2 |
+| 42 | `<months_name> and <days_name> are set together or not at all` | 2 |
+| 43 | `<months_name> must be a whole number of months from 1 to 1200: <months>` | 2 |
+| 44 | `<days_name> must be a whole number of days from 1 to 36500: <revision_days>` | 2 |
 | 45 | `the lines above carry a token this script does not render` | 2 |
 | 46 | `CLICKHOUSE_PROTO must be http or https: <proto>` | 2 |
 | 47 | `the server refused a request; it said:` | curl |

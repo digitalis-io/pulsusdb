@@ -43,6 +43,8 @@ pub const SCHEMA_VARS: &[&str] = &[
     "PULSUS_TRACEQL_INDEXED_ATTRIBUTES",
     "PULSUS_COST_RETENTION_MONTHS",
     "PULSUS_COST_REVISION_RETENTION_DAYS",
+    "PULSUS_CARBON_RETENTION_MONTHS",
+    "PULSUS_CARBON_REVISION_RETENTION_DAYS",
 ];
 
 /// The variables `schema/schema.sh` reads only to reach the server.
@@ -209,15 +211,15 @@ pub const REFUSALS: &[(&str, &str)] = &[
         "2",
     ),
     (
-        "PULSUS_COST_RETENTION_MONTHS and PULSUS_COST_REVISION_RETENTION_DAYS are set together or not at all",
+        "<months_name> and <days_name> are set together or not at all",
         "2",
     ),
     (
-        "PULSUS_COST_RETENTION_MONTHS must be a whole number of months from 1 to 1200: <cost_months>",
+        "<months_name> must be a whole number of months from 1 to 1200: <months>",
         "2",
     ),
     (
-        "PULSUS_COST_REVISION_RETENTION_DAYS must be a whole number of days from 1 to 36500: <cost_revision_days>",
+        "<days_name> must be a whole number of days from 1 to 36500: <revision_days>",
         "2",
     ),
     (
@@ -433,9 +435,19 @@ pub fn ctx_from_vars(
         }
     }
 
-    let cost = cost_retention(
-        non_empty("PULSUS_COST_RETENTION_MONTHS"),
-        non_empty("PULSUS_COST_REVISION_RETENTION_DAYS"),
+    let retention = |months_name, days_name| {
+        delivery_retention(
+            (months_name, non_empty(months_name)),
+            (days_name, non_empty(days_name)),
+        )
+    };
+    let cost = retention(
+        "PULSUS_COST_RETENTION_MONTHS",
+        "PULSUS_COST_REVISION_RETENTION_DAYS",
+    )?;
+    let carbon = retention(
+        "PULSUS_CARBON_RETENTION_MONTHS",
+        "PULSUS_CARBON_REVISION_RETENTION_DAYS",
     )?;
 
     Ok(RenderCtx {
@@ -466,24 +478,23 @@ pub fn ctx_from_vars(
         rollup_retention_days: tiering.rollup_retention_days,
         rollup_hot_days: tiering.rollup_hot_days,
         cost,
-        carbon: None,
+        carbon,
     })
 }
 
-/// CostQL's two retention settings (issue #1043): both or neither.
-fn cost_retention(
-    months: Option<&str>,
-    revision_days: Option<&str>,
+/// The two retention settings of a language with deliveries, each with its
+/// name: both or neither (issue #1043).
+fn delivery_retention(
+    (months_name, months): (&str, Option<&str>),
+    (days_name, revision_days): (&str, Option<&str>),
 ) -> Result<Option<DeliveryRetention>, String> {
     let (months, revision_days) = match (months, revision_days) {
         (None, None) => return Ok(None),
         (Some(months), Some(revision_days)) => (months, revision_days),
         _ => {
-            return Err(
-                "PULSUS_COST_RETENTION_MONTHS and PULSUS_COST_REVISION_RETENTION_DAYS are set \
-                 together or not at all"
-                    .to_string(),
-            );
+            return Err(format!(
+                "{months_name} and {days_name} are set together or not at all"
+            ));
         }
     };
     let up_to = |text: &str, most: u32| {
@@ -493,16 +504,10 @@ fn cost_retention(
     };
     Ok(Some(DeliveryRetention {
         months: up_to(months, 1200).ok_or_else(|| {
-            format!(
-                "PULSUS_COST_RETENTION_MONTHS must be a whole number of months from 1 to 1200: \
-                 {months}"
-            )
+            format!("{months_name} must be a whole number of months from 1 to 1200: {months}")
         })?,
         revision_days: up_to(revision_days, 36_500).ok_or_else(|| {
-            format!(
-                "PULSUS_COST_REVISION_RETENTION_DAYS must be a whole number of days from 1 to \
-                 36500: {revision_days}"
-            )
+            format!("{days_name} must be a whole number of days from 1 to 36500: {revision_days}")
         })?,
     }))
 }
