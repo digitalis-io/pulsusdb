@@ -45,15 +45,26 @@ impl From<Account> for (String, String) {
     }
 }
 
+/// A filter's pattern, as it was sent, and why it was not read.
+#[derive(Debug)]
+pub struct UnreadPattern {
+    pub pattern: String,
+    pub error: pulsus_re2::RegexCompileError,
+}
+
 /// The filters of a question.
 #[derive(Debug, Default)]
 pub struct Filters(Vec<(String, ValueTest)>);
 
 impl Filters {
     /// An error when one is a pattern that cannot be read.
-    pub fn new(matchers: &[LabelMatcher]) -> Result<Filters, pulsus_re2::RegexCompileError> {
+    pub fn new(matchers: &[LabelMatcher]) -> Result<Filters, UnreadPattern> {
         let tests = matchers.iter().map(|matcher| {
-            let test = ValueTest::new(matcher.op, &matcher.value)?;
+            let test = ValueTest::new(matcher.op, &matcher.value);
+            let test = test.map_err(|error| UnreadPattern {
+                pattern: matcher.value.clone(),
+                error,
+            })?;
             Ok((matcher.key.clone(), test))
         });
         tests.collect::<Result<_, _>>().map(Filters)

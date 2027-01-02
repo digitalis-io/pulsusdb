@@ -4,7 +4,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use pulsus_carbonql::query::figures::{self, FigureRow};
-use pulsus_carbonql::query::question::{Filters, SourceRow};
+use pulsus_carbonql::query::question::{Filters, SourceRow, UnreadPattern};
 use pulsus_carbonql::query::render::Asking;
 use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
@@ -23,7 +23,7 @@ use super::exec::{
 };
 use super::explain::Trace;
 use super::promql_recent::Kind;
-use super::re2_authority::first_invalid_regex_detail;
+use super::re2_authority::InvalidRegex;
 use crate::languages::{Language, LanguageTables};
 use crate::logql::error::ReadError;
 use crate::logql::{ExactAnswer, QueryResult};
@@ -187,11 +187,14 @@ pub(crate) async fn answer_carbon(
 ) -> Result<Answer, ReadError> {
     let form = pulsus_carbonql::query::read(asked)?;
     let matchers = &form.selector.matchers;
-    let invalid = |detail| ReadError::Promql(PromqlError::InvalidRegexMatcher { detail });
-    if let Some(detail) = first_invalid_regex_detail(&[matchers]) {
-        return Err(invalid(detail));
-    }
-    let filters = Filters::new(matchers).map_err(|refused| invalid(refused.to_string()))?;
+    let filters = Filters::new(matchers).map_err(|UnreadPattern { pattern, error }| {
+        let invalid = InvalidRegex {
+            pattern: &pattern,
+            refused: &error,
+        };
+        let detail = invalid.to_string();
+        ReadError::Promql(PromqlError::InvalidRegexMatcher { detail })
+    })?;
     let tables = reading
         .tables()
         .carbon

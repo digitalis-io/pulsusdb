@@ -24,7 +24,7 @@
 /// Re-exported for the crate-internal call sites (`metrics::labels`) —
 /// the #328 extraction's zero-call-site-churn contract.
 pub(crate) use pulsus_re2::pattern_requires_re2_authority;
-use pulsus_re2::{re2_pattern_to_rust, rust_regex_reason};
+use pulsus_re2::{RegexCompileError, re2_pattern_to_rust, rust_regex_reason};
 
 use super::matcher::{LabelMatcher, MatchOp};
 
@@ -87,13 +87,30 @@ pub(crate) fn first_invalid_regex_detail(matcher_sets: &[&[LabelMatcher]]) -> Op
         .filter(|m| matches!(m.op, MatchOp::Re | MatchOp::Nre))
         .find_map(|matcher| {
             let rewritten = re2_pattern_to_rust(&matcher.value);
-            let err = regex::Regex::new(&format!("^(?:{rewritten})$")).err()?;
-            Some(format!(
-                "^(?:{})$, error: {}",
-                matcher.value,
-                rust_regex_reason(&err)
-            ))
+            let refused = regex::Regex::new(&format!("^(?:{rewritten})$")).err()?;
+            let refused = RegexCompileError::Engine(refused);
+            let invalid = InvalidRegex {
+                pattern: &matcher.value,
+                refused: &refused,
+            };
+            Some(invalid.to_string())
         })
+}
+
+/// The `detail` for a pattern that was refused. Quotes the user's own text.
+pub(crate) struct InvalidRegex<'a> {
+    pub(crate) pattern: &'a str,
+    pub(crate) refused: &'a RegexCompileError,
+}
+
+impl std::fmt::Display for InvalidRegex<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.refused {
+            RegexCompileError::Engine(error) => rust_regex_reason(error),
+            RegexCompileError::TooLarge { .. } => self.refused.to_string(),
+        };
+        write!(f, "^(?:{})$, error: {reason}", self.pattern)
+    }
 }
 
 #[cfg(test)]
