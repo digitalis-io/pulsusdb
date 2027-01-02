@@ -206,6 +206,8 @@ pub(crate) async fn answer_carbon(
     };
     let question = match pulsus_carbonql::query::Asked::new(asked, &form, filters, asking) {
         Ok(question) => question,
+        // No statement is sent that would fail without the tables.
+        Err(_) if tables.are_missing => return Err(figures::not_built().into()),
         Err(answer) => return Ok(answer),
     };
     let sent = |stage, statement| Sent {

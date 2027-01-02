@@ -34,8 +34,9 @@ use tracing_subscriber::EnvFilter;
 use crate::app::{self, AppState, BuildInfo};
 use crate::chconfig::{
     NameCheckError, bootstrap_conn_config_from, build_label_cache, check_server_names,
-    conn_config_from, consistency_from, metric_writer_tables_from, profile_writer_tables_from,
-    read_schema_retention, trace_writer_tables_from, writer_tables_from,
+    conn_config_from, consistency_from, look_for_carbon_tables, metric_writer_tables_from,
+    profile_writer_tables_from, read_schema_retention, trace_writer_tables_from,
+    writer_tables_from,
 };
 use crate::delivery_api::{Storage, storage_over};
 use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
@@ -1097,7 +1098,8 @@ async fn ensure_schema_then_connect(
 
 /// The startup checks as one read request (issue #803): one client of the
 /// bootstrap pool, bound to one server, runs the version gate, the name
-/// check and the retention read; when that server fails, the whole
+/// check, the retention read and the look for the emissions' tables; when
+/// that server fails, the whole
 /// sequence runs once more on another healthy one.
 async fn startup_checks(
     pool: &Arc<ChPool>,
@@ -1123,7 +1125,9 @@ async fn startup_checks(
                 check_server_names(&client, required).await?;
                 // Issue #497: the retention comes from the database, never
                 // a setting.
-                read_schema_retention(&client, config).await
+                let retention_days = read_schema_retention(&client, config).await?;
+                look_for_carbon_tables(&client, config).await?;
+                Ok(retention_days)
             }
             .await;
             Attempt {

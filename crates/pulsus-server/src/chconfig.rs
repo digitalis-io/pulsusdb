@@ -8,6 +8,7 @@
 //! functions.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pulsus_carbonql::kind::CarbonQl;
 use pulsus_carbonql::query::render::CarbonTables;
@@ -452,6 +453,23 @@ fn bill_tables_from(config: &Config) -> BillTables {
     }
 }
 
+/// Whether the database had no table of emissions when this process started.
+/// The process serves one database, so it is the process's.
+static CARBON_IS_MISSING: AtomicBool = AtomicBool::new(false);
+
+/// Looks, as the server starts, whether the database has the emissions' tables:
+/// a question for which nothing is read would not find it out.
+pub(crate) async fn look_for_carbon_tables(
+    client: &ChClient,
+    config: &Config,
+) -> Result<(), NameCheckError> {
+    let database = &config.clickhouse.database;
+    let is_there = pulsus_schema::table_exists(client, database, CarbonQl::ROWS_TABLE);
+    let is_there = is_there.await.map_err(NameCheckError::Statement)?;
+    CARBON_IS_MISSING.store(!is_there, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Where the emissions are, and how much is answered.
 fn carbon_tables_from(config: &Config) -> CarbonTables {
     CarbonTables {
@@ -459,7 +477,7 @@ fn carbon_tables_from(config: &Config) -> CarbonTables {
         cluster: config.cluster.clone(),
         rows: of_all_shards(config, CarbonQl::ROWS_TABLE),
         most_series: config.reader.carbon_max_series,
-        are_missing: false,
+        are_missing: CARBON_IS_MISSING.load(Ordering::Relaxed),
     }
 }
 

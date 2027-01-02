@@ -80,6 +80,14 @@ pub async fn database_exists(client: &ChClient, db: &str) -> Result<bool, Schema
     Ok(!read_names(client, &sql).await?.is_empty())
 }
 
+/// Whether the connected server has `table` in `db`.
+pub async fn table_exists(client: &ChClient, db: &str, table: &str) -> Result<bool, SchemaError> {
+    let [db, table] = [db, table].map(|name| name.replace('\'', "''"));
+    let sql =
+        format!("SELECT name FROM system.tables WHERE database = '{db}' AND name = '{table}'");
+    Ok(!read_names(client, &sql).await?.is_empty())
+}
+
 /// The retention a database comment states: exactly `retention_days=<N>`,
 /// `N` a whole number from 1 to `u32::MAX` without a leading zero, the
 /// form `schema/schema.sh` accepts (issue #497). Anything else is `None`.
