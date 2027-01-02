@@ -103,13 +103,16 @@ fn date_time(seconds: u32) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
+/// The column of a publication that tells one scope from another.
+pub(crate) const SCOPE: &str = "scope_key";
+
 const PUBLISHED_BATCHES: &str = "\
 SELECT source_id, arrayJoin(newest_batches) AS batch_id
 FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batches
       FROM {all_servers:{language}_publications}
       WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
         AND {dates}_from < {until:DateTime('UTC')} AND {dates}_until > {from:DateTime('UTC')}
-      GROUP BY scope_key)
+      GROUP BY {scope})
 SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0";
 
 /// The batches of each scope's newest bill, of the bills that can have a line
@@ -118,7 +121,9 @@ pub fn published_batches(tables: &CatalogueTables, basis: DateBasis, span: &Span
     let sql = tables.render(PUBLISHED_BATCHES);
     Statement {
         tables: tables.table(publications::TABLE),
-        sql: sql.replace("{dates}", basis.columns()),
+        sql: sql
+            .replace("{dates}", basis.columns())
+            .replace("{scope}", SCOPE),
         parameters: span.parameters(),
     }
 }
@@ -184,6 +189,9 @@ mod tests {
     use pulsus_delivery::publications::{
         newest_epoch_statement, scope_publications_statement, source_publications_statement,
     };
+    use pulsus_delivery::removal::{
+        Page, StoredBatch, end_of_page, judged_batches, remove_lines, unfinished_removals,
+    };
     use pulsus_delivery::sources::{
         ManifestRow, SourceRow, newest_manifest_statement, source_list_statement,
     };
@@ -242,15 +250,10 @@ mod tests {
     fn the_statements() {
         let planned: Vec<(&str, &str)> = include_str!("../tests/files/statements.sql")
             .split("-- stmt: ")
+            .flat_map(|statement| statement.split("-- part: "))
             .filter_map(|statement| statement.split_once('\n'))
             .collect();
-        let single = CatalogueTables {
-            database: "pulsus".to_owned(),
-            language: "cost",
-            cluster: None,
-            insert_quorum: 0,
-            log_comment: None,
-        };
+        let single = on_one_server();
         let cluster = CatalogueTables {
             cluster: Some("prod".to_owned()),
             ..single.clone()
@@ -326,6 +329,15 @@ mod tests {
             from: 0,
             until: 1_796_083_200,
         };
+        let page = Page {
+            after: StoredBatch {
+                tenant_id: "t1".to_owned(),
+                source_id: "gcp-main".to_owned(),
+                batch_id: batch,
+            },
+            length: 10_000,
+        };
+        let old = [stored("t1", batch), stored("o'neill\\", (1, 2))];
         let text_of = |name: &str| {
             let mut planned = planned.iter();
             planned
@@ -334,13 +346,18 @@ mod tests {
                 .1
         };
 
-        for (tables, server_count, every_server, shard, lines) in [
+        for (tables, server_count, every_server, shard, lines, of_removal) in [
             (
                 single,
                 "toUInt64(1)",
                 "system.one",
                 "'1'",
                 "focus_rows_CostAndUsage",
+                [
+                    "system.mutations",
+                    "pulsus.focus_rows_CostAndUsage",
+                    "pulsus.focus_rows_CostAndUsage",
+                ],
             ),
             (
                 cluster,
@@ -348,8 +365,14 @@ mod tests {
                 "clusterAllReplicas('prod', system.one)",
                 "getMacro('shard')",
                 "focus_rows_CostAndUsage_dist",
+                [
+                    "clusterAllReplicas('prod', system.mutations)",
+                    "cluster('prod', pulsus.focus_rows_CostAndUsage)",
+                    "pulsus.focus_rows_CostAndUsage ON CLUSTER 'prod'",
+                ],
             ),
         ] {
+            let [mutations, stored_lines, removed_from] = of_removal;
             let in_plan = |planned: &str| {
                 let mut text = planned.trim_end().to_owned();
                 let batches = text_of("published_batches").trim_end();
@@ -358,6 +381,15 @@ mod tests {
                     text = text.replace(&format!("{{published_batches:{dates}}}"), &batches);
                 }
                 let mut text = text
+                    .replace("{stored_batches}", text_of("stored_batches").trim_end())
+                    .replace("{language}", "cost")
+                    .replace("{scope}", "scope_key")
+                    .replace("{all_servers_system:mutations}", mutations)
+                    .replace("{line_table}{on_cluster}", removed_from)
+                    .replace(
+                        "FROM {lines}\n WHERE",
+                        &format!("FROM {stored_lines}\n WHERE"),
+                    )
                     .replace("{dates}", "charged")
                     .replace("{servers}", server_count)
                     .replace("{every_server}", every_server)
@@ -380,6 +412,13 @@ mod tests {
                 }
                 text.replace("{table:cost_import_digests}", "pulsus.cost_import_digests")
             };
+            let database = ("database", "pulsus");
+            let of_page = [
+                ("after_tenant", "t1"),
+                ("after_source", "gcp-main"),
+                ("after_batch", "01234567-89ab-4cde-8f01-23456789abcd"),
+                ("page", "10000"),
+            ];
             let tenant = ("tenant", "t1");
             let source_id = ("source_id", "gcp-main");
             let version = ("mapping_version", "1");
@@ -491,12 +530,50 @@ mod tests {
                     invoiced(&tables, lines, &span),
                     of_span.to_vec(),
                 ),
+                (
+                    "unfinished_removals",
+                    unfinished_removals::<CostQl>(&tables),
+                    vec![database, ("line_table_name", "focus_rows_CostAndUsage")],
+                ),
+                (
+                    "judged_batches",
+                    judged_batches::<CostQl>(&tables, 1_797_336_000_007, &page),
+                    [
+                        vec![database, ("now", "1797336000.007")],
+                        of_page.to_vec(),
+                        vec![
+                            (
+                                "ends",
+                                "['expired','failed','stale_sequence','sequence_conflict']",
+                            ),
+                            ("open_for", "5184000000"),
+                        ],
+                    ]
+                    .concat(),
+                ),
+                (
+                    "end_of_page",
+                    end_of_page::<CostQl>(&tables, &page),
+                    of_page.to_vec(),
+                ),
+                (
+                    "remove_lines",
+                    remove_lines::<CostQl>(&tables, &old).remove(0),
+                    vec![(
+                        "removed",
+                        "[('t1','01234567-89ab-4cde-8f01-23456789abcd'),\
+                         ('o\\'neill\\\\','00000000-0000-0001-0000-000000000002')]",
+                    )],
+                ),
             ];
+            // A part is sent within others alone.
+            let sent = planned.iter().filter(|(name, _)| *name != "stored_batches");
+            let sent: Vec<_> = sent.collect();
             assert_eq!(
                 built.iter().map(|(name, ..)| *name).collect::<Vec<_>>(),
-                planned.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+                sent.iter().map(|(name, _)| *name).collect::<Vec<_>>()
             );
-            for ((name, statement, parameters), (_, text)) in built.iter().zip(&planned) {
+            for ((name, statement, parameters), (_, text)) in built.iter().zip(&sent) {
                 assert_eq!(statement.sql, in_plan(text), "{name}");
                 let sent: Vec<(&str, &str)> = statement
                     .parameters
@@ -532,6 +609,40 @@ mod tests {
             let mut declared = declared_columns(table);
             declared.retain(|name| name != "INDEX");
             assert_eq!(sent, declared, "{table}");
+        }
+    }
+
+    fn stored(tenant: &str, batch_id: Uuid) -> StoredBatch {
+        StoredBatch {
+            tenant_id: tenant.to_owned(),
+            source_id: "gcp-main".to_owned(),
+            batch_id,
+        }
+    }
+
+    /// T3 of the fifth part.
+    #[test]
+    fn a_thousand_batches_a_removal() {
+        let batches: Vec<StoredBatch> =
+            (1..=2500).map(|number| stored("t1", (7, number))).collect();
+        let removals = remove_lines::<CostQl>(&on_one_server(), &batches);
+        let named = |removal: &Statement| removal.parameters[0].1.matches("'t1'").count();
+        assert_eq!(
+            removals.iter().map(named).collect::<Vec<_>>(),
+            [1000, 1000, 500]
+        );
+        let last = format!("'{}'", uuid_text((7, 2500)));
+        assert!(removals[2].parameters[0].1.contains(&last));
+        assert_eq!(remove_lines::<CostQl>(&on_one_server(), &[]), []);
+    }
+
+    fn on_one_server() -> CatalogueTables {
+        CatalogueTables {
+            database: "pulsus".to_owned(),
+            language: "cost",
+            cluster: None,
+            insert_quorum: 0,
+            log_comment: None,
         }
     }
 }

@@ -42,6 +42,7 @@ use pulsus_clickhouse::{
 /// plus `ANSWER_PIN_NAMES`, whose overflow modes `QuerySettings::answer_pins`
 /// sets in a loop the textual scan cannot see.
 const INJECTED_SETTINGS: &[&str] = &[
+    "additional_table_filters",
     // Issue #989 step P7a: a range function that ClickHouse computes.
     "allow_experimental_ts_to_grid_aggregate_function",
     // A trace statement carrying a `!` demand keeps its conjuncts in the
@@ -52,6 +53,8 @@ const INJECTED_SETTINGS: &[&str] = &[
     "deduplicate_insert",
     "distinct_overflow_mode",
     "distributed_aggregation_memory_efficient",
+    // Issue #1043: how long a removal waits for every server to take it.
+    "distributed_ddl_task_timeout",
     "distributed_foreground_insert",
     // #603 follow-up: the answer pins (`QuerySettings::answer_pins`).
     "distributed_group_by_no_merge",
@@ -83,7 +86,9 @@ const INJECTED_SETTINGS: &[&str] = &[
     // Issue #623: the label join on every series read that returns labels.
     "join_algorithm",
     "join_overflow_mode",
+    "join_use_nulls",
     "json_type_escape_dots_in_keys",
+    "limit",
     // Issue #599 part B: the clustered graph read takes a shard's
     // replicas in order.
     "load_balancing",
@@ -117,6 +122,7 @@ const INJECTED_SETTINGS: &[&str] = &[
     "min_insert_block_size_bytes_for_materialized_views",
     "min_insert_block_size_rows",
     "min_insert_block_size_rows_for_materialized_views",
+    "offset",
     "optimize_aggregators_of_group_by_keys",
     "optimize_distributed_group_by_sharding_key",
     // A default-tenant read keeps `org_id = ''` and reads in key order.
@@ -328,11 +334,11 @@ async fn every_injected_setting_is_live_and_not_obsolete() {
     let expected: BTreeSet<&str> = INJECTED_SETTINGS
         .iter()
         .copied()
-        .filter(|k| !HTTP_INTERFACE_PARAMS.contains(k))
+        .filter(|key| !HTTP_INTERFACE_PARAMS.contains(key))
         .collect();
     let quoted = expected
         .iter()
-        .map(|k| format!("'{k}'"))
+        .map(|key| format!("'{key}'"))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -355,7 +361,7 @@ async fn every_injected_setting_is_live_and_not_obsolete() {
 
     let missing: Vec<_> = expected
         .iter()
-        .filter(|k| !seen.contains(**k))
+        .filter(|key| !seen.contains(**key))
         .copied()
         .collect();
     assert!(
@@ -374,7 +380,7 @@ async fn every_injected_setting_is_live_and_not_obsolete() {
     // rather than settings we forgot to check.
     let quoted_exempt = HTTP_INTERFACE_PARAMS
         .iter()
-        .map(|k| format!("'{k}'"))
+        .map(|key| format!("'{key}'"))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -434,7 +440,7 @@ async fn every_answer_family_member_is_pinned_or_exempt() {
         while let Some(row) = stream.next().await {
             let name = row.expect("decode system.settings row").name;
             let pinned = ANSWER_PIN_NAMES.contains(&name.as_str());
-            let exempt = family.exempt.iter().any(|(e, _)| *e == name);
+            let exempt = family.exempt.iter().any(|(setting, _)| *setting == name);
             if !pinned && !exempt {
                 unnamed.push((name.clone(), family.name));
             }
@@ -453,9 +459,9 @@ async fn every_answer_family_member_is_pinned_or_exempt() {
         .chain(
             ANSWER_FAMILIES
                 .iter()
-                .flat_map(|f| f.exempt.iter().map(|(e, _)| *e)),
+                .flat_map(|family| family.exempt.iter().map(|(setting, _)| *setting)),
         )
-        .filter(|n| !listed.contains(*n))
+        .filter(|name| !listed.contains(*name))
         .collect();
     assert!(
         named.is_empty(),
