@@ -28,7 +28,7 @@ mod live_db;
 #[path = "support/lossy_proxy.rs"]
 mod lossy_proxy;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use pulsus_clickhouse::ChClient;
@@ -49,7 +49,7 @@ use costql_pickers::{
 use costql_query::{
     CHART, DAY, DECEMBER, Expected, FIRST_QUERY, JANUARY, Ledger, NOVEMBER, OCTOBER, OF_BOTH,
     Times, assert_statements, body, encoded, get, get_with, metric, path, post, questions,
-    result_of, rows_read, said_of,
+    result_of, rows_read, said_of, statements_of,
 };
 use costql_single::{clickhouse_address, client, spawn, spawn_at};
 use costql_tags::{
@@ -687,6 +687,9 @@ async fn a_pushed_cost_name() {
     }
 }
 
+/// What the lists of metrics have sent before there were cost names.
+const STATEMENTS_OF_THE_METRICS: &str = include_str!("fixtures/pickers_of_metrics_statements.sql");
+
 /// T7 of query plan 5: who has no source sees and sends what there was before.
 #[tokio::test(flavor = "multi_thread")]
 async fn pickers_without_a_source() {
@@ -782,6 +785,13 @@ async fn pickers_without_a_source() {
         assert_eq!((reply.status, reply.body), (200, success(described)));
         requests.push((reply.query_id, 1));
         assert_statements(&client, &requests).await;
+        let mut sent = BTreeSet::new();
+        for (request, _) in &requests {
+            sent.extend(statements_of(&client, database.name(), request).await);
+        }
+        let sent: Vec<String> = sent.into_iter().collect();
+        let sent = sent.join(";\n\n") + ";\n";
+        assert_eq!(sent, STATEMENTS_OF_THE_METRICS);
 
         let every = list("labels", &[r#"{__name__=~".*"}"#], times);
         assert_eq!(get(server.port, "t1", &every).status, 400);
