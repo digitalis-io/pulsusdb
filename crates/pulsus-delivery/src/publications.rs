@@ -38,7 +38,8 @@ pub struct NewestEpoch {
     pub epoch: u64,
     /// Unix milliseconds.
     pub newest_published_at: i64,
-    /// The newest first.
+    /// Those of its deliveries, the newest first: of a row that is no
+    /// delivery's, [`EarlierPublication::OF_SCOPE`] need not tell.
     pub scope_epochs: Vec<u64>,
     claims: u64,
     holders: u64,
@@ -86,7 +87,7 @@ const NEWEST_EPOCH: &str = "\
 SELECT max(newest) AS epoch, max(latest) AS newest_published_at, arrayReverseSort(groupUniqArrayArray(of_scope)) AS scope_epochs,
        toUInt64(multiIf(epoch = 0, 0, max(held) > epoch, 2, 1)) AS claims, countEqual(groupArray(held), epoch) AS holders, {servers} AS servers
 FROM (SELECT hostName() AS host, max(epoch) AS newest, max(published_at) AS latest, count() AS held,
-             groupArrayIf(epoch, scope_key = {scope_key:UInt128}) AS of_scope
+             groupArrayIf(epoch, scope_key = {scope_key:UInt128} AND identity != '') AS of_scope
       FROM {all_servers:{language}_publications}
       WHERE tenant_id = {tenant:String}
       GROUP BY host)";
@@ -148,7 +149,8 @@ impl<Kind: DataKind> Counted for ScopePublication<Kind> {
     }
 }
 
-const SCOPE_PUBLICATIONS: &str = "\
+/// See [`EarlierPublication::OF_SCOPE`]: one that answers every row.
+pub(crate) const OF_SCOPE: &str = "\
 SELECT epoch, any(({columns})) AS publication,
        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
 FROM {all_servers:{language}_publications}
@@ -160,27 +162,36 @@ pub fn scope_publications_statement<Kind: DataKind>(
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
+    sought: &SoughtOf<Kind>,
 ) -> Statement {
+    let of_scope = Kind::Publication::OF_SCOPE;
+    let mut parameters = vec![
+        (TENANT.parameter, tenant.to_owned()),
+        ("scope_key", scope_key.to_string()),
+    ];
+    parameters.extend(Kind::Publication::parameters(sought));
     Statement {
         tables: tables.table(TABLE),
-        sql: tables.render(&SCOPE_PUBLICATIONS.replace("{columns}", Kind::Publication::COLUMNS)),
-        parameters: vec![
-            (TENANT.parameter, tenant.to_owned()),
-            ("scope_key", scope_key.to_string()),
-        ],
+        sql: tables.render(&of_scope.replace("{columns}", Kind::Publication::COLUMNS)),
+        parameters,
     }
 }
 
-/// Every publication under one scope key, the newest first. Read again until it
-/// shows each epoch of `seen`, which are known to be the scope's.
+/// What a request looks for among the publications of `Kind`.
+pub type SoughtOf<Kind> = <<Kind as DataKind>::Publication as EarlierPublication>::Sought;
+
+/// The publications under one scope key, the newest first, and with them what
+/// is `sought`. Read again until it shows each epoch of `seen`, which are known
+/// to be the scope's.
 pub async fn scope_publications<Kind: DataKind>(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
+    sought: &SoughtOf<Kind>,
     seen: &[u64],
 ) -> Result<Vec<Kind::Publication>, ClaimError> {
-    let statement = scope_publications_statement::<Kind>(tables, tenant, scope_key);
+    let statement = scope_publications_statement::<Kind>(tables, tenant, scope_key, sought);
     let shows_them = |publications: &[ScopePublication<Kind>]| {
         let shows = |epoch: &u64| publications.iter().any(|shown| shown.epoch == *epoch);
         seen.iter().all(shows)
@@ -234,7 +245,7 @@ impl Counted for SourcePublication {
 
 const SOURCE_PUBLICATIONS: &str = "\
 WITH {newest},
-     last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:{language}_publications} WHERE tenant_id = {tenant:String} GROUP BY source_id)
+     last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:{language}_publications} WHERE tenant_id = {tenant:String} AND identity != '' GROUP BY source_id)
 SELECT source_id, last_epoch, last_publication_at, place, published_epoch, published_import, publication_claims, publication_holders, {servers} AS servers
 FROM (SELECT source_id, max(epoch) AS last_epoch, max(published) AS last_publication_at,
              maxIf(epoch, is_newest) AS published_epoch, anyIf(import, is_newest) AS published_import,

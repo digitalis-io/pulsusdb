@@ -227,7 +227,7 @@ impl Health {
 }
 
 /// A time in Unix milliseconds, as an answer writes it.
-fn rfc3339(milliseconds: i64) -> String {
+pub(crate) fn rfc3339(milliseconds: i64) -> String {
     chrono::DateTime::from_timestamp_millis(milliseconds)
         .unwrap_or_default()
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)

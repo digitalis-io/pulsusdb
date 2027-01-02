@@ -30,6 +30,9 @@ pub struct Name<Amount: 'static, Value: 'static> {
     /// What the time range picks, as in "charges".
     pub picked: &'static str,
     pub labels: &'static [Label<Value>],
+    /// Whether they are not those of the language's other names. A refusal of
+    /// a label then speaks of this name alone.
+    pub has_own_labels: bool,
 }
 
 /// When a series has a label.

@@ -113,6 +113,9 @@ impl Grouping {
             both(self.floats, self.hists)
         };
         series.retain_mut(|one| {
+            if request_memory::stopped() {
+                return false;
+            }
             let Some((name, labels)) = of(one.fingerprint) else {
                 return false;
             };
@@ -215,7 +218,7 @@ mod tests {
     }
 
     /// Issue #990: a read whose request was told to stop joins no series'
-    /// floats and histograms.
+    /// floats and histograms, and names none.
     #[tokio::test]
     async fn a_stopped_read_joins_no_more_series() {
         let labels = LabelSet::default();
@@ -226,15 +229,16 @@ mod tests {
                 grouping.hist(hist_row(raw, 20, 3));
             }
             let series = grouping.finish(|_| Some(("m", &labels))).expect("series");
-            series.iter().filter(|one| one.samples.len() == 2).count()
+            let joined = series.iter().filter(|one| one.samples.len() == 2);
+            (joined.count(), series.len())
         };
-        let request = request_memory::Requests::default().enter("/q", "id");
-        request_memory::scope(std::sync::Arc::clone(&request), async {
-            assert_eq!(read(), 2);
-            request.stop();
-            assert_eq!(read(), 0);
-        })
-        .await;
+        // Each series is asked for as it is joined, then as it is named.
+        for (asks, want) in [(0, (0, 0)), (3, (1, 1)), (4, (2, 2))] {
+            let request = request_memory::Requests::default().enter("/q", "id");
+            request.stop_after(asks);
+            let read = request_memory::scope(request, async { read() }).await;
+            assert_eq!(read, want, "joined, named after {asks}");
+        }
     }
 
     /// Each kept sample as `id time value-bits`, a histogram's count after `h`.

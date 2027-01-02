@@ -1,14 +1,17 @@
 //! A question: what the clouds emitted in the months of a range (issue
-//! #1147). It is answered by at most two statements, which the caller sends.
+//! #1147), or which accounts are missing in them and why (issue #1148). It is
+//! answered by at most two statements, which the caller sends.
 //!
 //! | module | its one decision |
 //! |---|---|
 //! | [`registry`] | what a carbon name and a label is |
 //! | [`question`] | which months count, and the state of each account's month |
 //! | [`render`] | the two statements |
+//! | [`coverage`] | what is told of the state of each account's month |
 //! | [`figures`] | whether every row was read, and the series |
 //! | [`notes`] | what the reader is told beside the figures |
 
+pub mod coverage;
 pub mod figures;
 mod month;
 pub mod notes;
@@ -19,7 +22,7 @@ pub mod render;
 #[cfg(test)]
 mod testing;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pulsus_language::answer::Answer;
 use pulsus_language::error::LanguageError;
@@ -30,13 +33,13 @@ use serde::Serialize;
 
 use figures::{FigureRow, Figures, months_of};
 use month::Month;
-use notes::{Methods, Note, methods, notes};
+use notes::{Methods, Note, methods, notes, notes_of_coverage};
 use question::{Chosen, Filters, NoValue, Question, SourceRow, Times};
-use registry::{CARBON, Column, Value};
+use registry::{Amount, CARBON, Column, NamedLabel, Source, Told, Value};
 use render::Asking;
 
 /// The question of `asked`, or why it is refused.
-pub fn read<'a>(asked: &form::Asked<'a>) -> Result<Form<'a, (), Value>, LanguageError> {
+pub fn read<'a>(asked: &form::Asked<'a>) -> Result<Form<'a, Amount, Value>, LanguageError> {
     form::read(asked, &CARBON)
 }
 
@@ -47,7 +50,11 @@ pub struct Asked<'a> {
     /// The time of the answer, in Unix milliseconds.
     at_ms: i64,
     filters: Filters,
-    columns: Vec<&'static Column>,
+    amount: Amount,
+    labels: Vec<NamedLabel>,
+    /// Whether a label or a filter tells the accounts inside a billing account
+    /// apart.
+    by_sub_account: bool,
     asking: Asking<'a>,
 }
 
@@ -63,7 +70,7 @@ impl<'a> Asked<'a> {
     /// The answer if the range picks nothing.
     pub fn new(
         asked: &form::Asked<'_>,
-        form: &Form<'_, (), Value>,
+        form: &Form<'_, Amount, Value>,
         filters: Filters,
         asking: Asking<'a>,
     ) -> Result<Asked<'a>, Answer> {
@@ -72,22 +79,25 @@ impl<'a> Asked<'a> {
             from_ms: until_ms.saturating_sub(form.selector.range_ms.unwrap_or_default()),
             until_ms,
         };
+        let amount = *form.amount;
+        let without_value = |reason| Said::without_value(amount, reason).beside(Vec::new());
+        let filtered = form.filters.iter().map(|(named, ..)| named);
+        let mut named = form.labels.iter().chain(filtered);
+        let tells_sub_accounts = Some(Source::Told(Told::SubAccount));
         Ok(Asked {
             times: Times::of(range, asked.now_ms).map_err(without_value)?,
             at_ms: until_ms,
             filters,
-            columns: form
-                .labels
-                .iter()
-                .filter_map(|named| named.label.value)
-                .collect(),
+            amount,
+            by_sub_account: named.any(|named| named.label.value == tells_sub_accounts),
+            labels: form.labels.clone(),
             asking,
         })
     }
 
     /// Who has delivered what.
     pub fn deliveries_found(&self) -> Statement {
-        render::deliveries_found(&self.times, &self.asking)
+        render::deliveries_found(&self.times, self.by_sub_account, &self.asking)
     }
 
     /// The question, now that the rows of [`Asked::deliveries_found`] are
@@ -95,7 +105,11 @@ impl<'a> Asked<'a> {
     pub fn compiled(self, rows: &[SourceRow]) -> Result<Compiled<'a>, LanguageError> {
         let question = Question::new(&self.times, &self.filters, rows)?;
         Ok(Compiled {
-            chosen: question.chosen(),
+            chosen: match self.amount {
+                Amount::Emissions => question.chosen(),
+                // The states need no row.
+                Amount::Coverage => Chosen::default(),
+            },
             question,
             asked: self,
         })
@@ -105,12 +119,10 @@ impl<'a> Asked<'a> {
 impl Compiled<'_> {
     /// The figures; `None` if nothing that was delivered can be in them.
     pub fn kilograms(&self) -> Option<Statement> {
-        let Asked {
-            columns, asking, ..
-        } = &self.asked;
         let bases = self.question.bases.len();
         let is_any = !self.chosen.epochs.is_empty();
-        is_any.then(|| render::kilograms(&self.chosen, columns, bases, asking))
+        let asking = &self.asked.asking;
+        is_any.then(|| render::kilograms(&self.chosen, &self.columns(), bases, asking))
     }
 
     /// The answer with the rows of [`Compiled::kilograms`], `None` if it was
@@ -121,22 +133,56 @@ impl Compiled<'_> {
         rows: Option<Vec<FigureRow>>,
         limit: Option<usize>,
     ) -> Result<Answer, LanguageError> {
-        let most_series = self.asked.asking.tables.most_series;
-        let checked = |rows| Figures::checked(rows, &self.chosen, most_series);
-        let figures = rows.map(checked).transpose()?.unwrap_or_default();
-        let series = figures.series(&self.asked.columns, self.asked.at_ms);
-        let said = Said::of(&self.question, &figures, &self.asked.columns);
-        let mut answer = said.beside(series);
+        let Asked {
+            at_ms,
+            filters,
+            labels,
+            by_sub_account,
+            asking,
+            ..
+        } = &self.asked;
+        let most_series = asking.tables.most_series;
+        let question = &self.question;
+        let mut answer = match self.asked.amount {
+            Amount::Emissions => {
+                let checked = |rows| Figures::checked(rows, &self.chosen, most_series);
+                let figures = rows.map(checked).transpose()?.unwrap_or_default();
+                let columns = self.columns();
+                let series = figures.series(&columns, *at_ms);
+                Said::of(question, &figures, &columns).beside(series)
+            }
+            Amount::Coverage => {
+                let by_sub_account = *by_sub_account;
+                let series = coverage::series(
+                    question,
+                    filters,
+                    labels,
+                    by_sub_account,
+                    *at_ms,
+                    most_series,
+                );
+                Said::of_coverage(question).beside(series?)
+            }
+        };
         let most = limit.unwrap_or(usize::MAX);
         answer.cut = answer.series.len() > most;
         answer.series.truncate(most);
         Ok(answer)
     }
-}
 
-/// The answer to a question for which nothing has to be read.
-fn without_value(reason: NoValue) -> Answer {
-    Said::without_value(reason).beside(Vec::new())
+    /// The labels that are read from the rows.
+    fn columns(&self) -> Vec<&'static Column> {
+        let values = self
+            .asked
+            .labels
+            .iter()
+            .filter_map(|named| named.label.value);
+        let columns = values.filter_map(|value| match value {
+            Source::Column(column) => Some(column),
+            Source::Told(_) => None,
+        });
+        columns.collect()
+    }
 }
 
 /// What an answer says beside its series.
@@ -149,17 +195,54 @@ struct Said {
 
 #[derive(Serialize)]
 struct Facts<'a> {
-    unit: &'static str,
-    /// By basis, those with a figure.
-    months: BTreeMap<&'a str, Vec<Month>>,
-    methods: Vec<Methods>,
+    #[serde(flatten)]
+    of_amount: FactsOf<'a>,
     notes: &'a [Note],
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FactsOf<'a> {
+    Emissions {
+        unit: &'static str,
+        /// By basis, those with a figure.
+        months: BTreeMap<&'a str, Vec<Month>>,
+        methods: Vec<Methods>,
+    },
+    Coverage {
+        /// Those that are asked about.
+        months: BTreeSet<Month>,
+    },
+}
+
+impl FactsOf<'_> {
+    fn emissions<'a>(months: BTreeMap<&'a str, Vec<Month>>, figures: &Figures) -> FactsOf<'a> {
+        let mut methods = methods(figures.wholes.values());
+        for of_provider in &mut methods {
+            of_provider.versions.retain(|version| !version.is_empty());
+        }
+        FactsOf::Emissions {
+            unit: "kgCO2e",
+            months,
+            methods,
+        }
+    }
+}
+
 impl Said {
-    fn without_value(reason: NoValue) -> Said {
-        let note = Note::no_value(reason);
-        Said::new(BTreeMap::new(), &Figures::default(), &[note])
+    fn without_value(amount: Amount, reason: NoValue) -> Said {
+        let facts = match amount {
+            Amount::Emissions => FactsOf::emissions(BTreeMap::new(), &Figures::default()),
+            Amount::Coverage => FactsOf::Coverage {
+                months: BTreeSet::new(),
+            },
+        };
+        Said::new(facts, &[Note::no_value(reason)])
+    }
+
+    fn of_coverage(question: &Question) -> Said {
+        let months = question.months();
+        Said::new(FactsOf::Coverage { months }, &notes_of_coverage(question))
     }
 
     /// Of the answer to `question`, whose figures by `columns` are `figures`.
@@ -174,20 +257,11 @@ impl Said {
                 whole.map_or_else(Vec::new, |whole| months_of(&whole.months)),
             )
         });
-        Said::new(months.collect(), figures, &notes)
+        Said::new(FactsOf::emissions(months.collect(), figures), &notes)
     }
 
-    fn new(months: BTreeMap<&str, Vec<Month>>, figures: &Figures, notes: &[Note]) -> Said {
-        let mut methods = methods(figures.wholes.values());
-        for of_provider in &mut methods {
-            of_provider.versions.retain(|version| !version.is_empty());
-        }
-        let facts = Facts {
-            unit: "kgCO2e",
-            months,
-            methods,
-            notes,
-        };
+    fn new(of_amount: FactsOf<'_>, notes: &[Note]) -> Said {
+        let facts = Facts { of_amount, notes };
         Said {
             warnings: notes::texts(notes),
             facts: serde_json::to_string(&facts).unwrap_or_default(),
@@ -338,15 +412,16 @@ mod tests {
         };
         let unknown = bad(
             "UNKNOWN_CARBON_NAME: carbonql:emision is not a carbon name; this server has \
-             carbonql:emissions",
+             carbonql:emissions, carbonql:coverage",
         );
         let without_range = bad("INVALID_CONTEXT: carbonql:emissions is read over a range: \
              sum_over_time(carbonql:emissions[$__range])");
+        let without_range_again = without_range.clone();
         let pod = bad(
             "UNKNOWN_DIMENSION: pod is not a label of a carbon name; these are: provider, \
              billing_account, usage_month, basis, kind, months",
         );
-        let coverage = later("carbonql:coverage is not available");
+        let spend = later("carbonql:spend is not available");
         let region = later("region is not available for carbon names");
         let mut cases: Vec<(String, String)> = [
             (
@@ -395,7 +470,7 @@ mod tests {
             ),
             // Which refusal comes first.
             ("carbonql:coverage + carbonql:emision", unknown.clone()),
-            ("carbonql:emissions + carbonql:coverage", coverage),
+            ("carbonql:emissions + carbonql:spend", spend),
             (
                 "carbonql:emissions + rate(carbonql:emissions[30d] offset 1d)",
                 without_range,
@@ -421,7 +496,6 @@ mod tests {
         .into();
         for name in [
             "restatement",
-            "coverage",
             "method_info",
             "spend",
             "list_spend",
@@ -441,9 +515,11 @@ mod tests {
             "scope",
             "team",
             "pod",
+            "state",
+            "reason",
         ] {
             let text = match label {
-                "pod" => pod.clone(),
+                "pod" | "state" | "reason" => pod.replace("pod is", &format!("{label} is")),
                 label => later(&format!("{label} is not available for carbon names")),
             };
             for query in [
@@ -457,6 +533,65 @@ mod tests {
         for (query, text) in &cases {
             assert_eq!(&asked(query, 0, &[]), text, "{query}");
         }
+
+        // Those of the accounts' months.
+        const COVERAGE: &str = "sum_over_time(carbonql:coverage[30d])";
+        let account = "provider billing_account";
+        let not_its = |label: &str| {
+            bad(&format!(
+                "UNKNOWN_DIMENSION: {label} is not a label of carbonql:coverage; these are: \
+                 provider, billing_account, sub_account, usage_month, state, reason, months"
+            ))
+        };
+        let of = |text: String| text.replace("carbonql:emissions", "carbonql:coverage");
+        for (query, text) in [
+            ("COUNTED", format!("{account} state reason months")),
+            ("sum(COUNTED)", "months".to_owned()),
+            ("sum by (state) (COUNTED)", "state months".to_owned()),
+            (
+                "sum by (usage_month, sub_account, months) (COUNTED)",
+                "sub_account usage_month months".to_owned(),
+            ),
+            (
+                "sum without (reason, billing_account) (COUNTED)",
+                "provider state months".to_owned(),
+            ),
+            (
+                "sum_over_time(carbonql:coverage{sub_account=\"2\", state!=\"whole\"}[30d])",
+                format!("{account} sub_account state reason months"),
+            ),
+            (
+                "sum without (months) (COUNTED)",
+                apart("sum without (months) would count an account once for each month"),
+            ),
+            (
+                "sum_over_time(carbonql:coverage{basis=\"a\"}[30d])",
+                not_its("basis"),
+            ),
+            ("sum by (kind) (COUNTED)", not_its("kind")),
+            ("sum without (pod) (COUNTED)", not_its("pod")),
+            ("sum by (region) (COUNTED)", not_its("region")),
+            (
+                "sum_over_time(carbonql:coverage{months=\"a\"}[30d])",
+                of_filter("months"),
+            ),
+            (
+                "sum_over_time(carbonql:coverage{usage_month=\"a\"}[30d])",
+                of_filter("usage_month"),
+            ),
+            ("rate(carbonql:coverage[30d])", form("rate")),
+            ("carbonql:coverage", of(without_range_again)),
+            (
+                "sum_over_time(carbonql:coverage[30d] offset 1d)",
+                of(moved("offset")),
+            ),
+        ] {
+            let query = query.replace("COUNTED", COVERAGE);
+            assert_eq!(asked(&query, 0, &[]), text, "{query}");
+        }
+        let charted = later("carbonql:coverage is not available over time")
+            + "; ask for it with an instant query";
+        assert_eq!(asked(COVERAGE, 60_000, &[]), charted);
 
         let charted = later("carbonql:emissions is not available over time")
             + "; ask for it with an instant query";

@@ -5,16 +5,19 @@ use clickhouse::Row;
 use pulsus_catalogue::claim::{CatalogueRow, CatalogueTables, KeyColumn, Statement, TENANT};
 use pulsus_delivery::answer::Registered;
 use pulsus_delivery::catalogue::{HeldPart, Uuid, uuid_text};
-use pulsus_delivery::create::Delivery;
+use pulsus_delivery::create::{Delivery, key_of};
 use pulsus_delivery::import::Quarantine;
-use pulsus_delivery::kind::{DataKind, EarlierPublication, LinesOfShard};
+use pulsus_delivery::kind::{DataKind, EarlierPublication, LinesOfShard, SameScope};
 use pulsus_delivery::publications;
-use pulsus_delivery::publish::{Candidate, Contender, Epoch, KeptOut, Ready, may_follow, of_scope};
+use pulsus_delivery::publish::{Candidate, Contender, Epoch, KeptOut, Ready, may_follow};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::encode::ROWS_TABLE;
 use crate::kind::CarbonQl;
-use crate::terms::account;
+use crate::outcomes::{DELIVERED, ORDER_OF_READS};
+use crate::reader::{self, Project};
+use crate::terms::{Month, account};
 
 /// The account is another source's.
 pub const OTHER_SOURCE: &str = "other_source";
@@ -105,7 +108,17 @@ pub struct PublicationRow {
     pub method_version: String,
     /// The times are in Unix milliseconds.
     pub cloud_time: i64,
-    /// When the import was created.
+    /// What became of the read: [`DELIVERED`], or an outcome of its table.
+    pub outcome: String,
+    /// When the read began, by its sender's clock.
+    pub read_at: i64,
+    /// Why it failed, as its sender wrote it.
+    pub reason: String,
+    /// That of the delivery, or of the content that is confirmed.
+    pub content_hash: String,
+    /// Those that its rows name.
+    pub sub_accounts: Vec<Project>,
+    /// When the import was created, or the record came.
     pub arrived_at: i64,
     /// Never before that of an earlier epoch.
     pub published_at: i64,
@@ -144,7 +157,8 @@ impl CatalogueRow for PublicationRow {
     }
 }
 
-/// One publication of an account: what the next one is compared with.
+/// One row of an account, a delivery's or a read's: what the next one is
+/// compared with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publication {
     pub epoch: u64,
@@ -156,15 +170,69 @@ pub struct Publication {
     pub source_id: String,
     /// The account and the month.
     pub scope: Vec<String>,
+    pub outcome: String,
+    /// Unix milliseconds.
+    pub read_at: i64,
+    pub content_hash: String,
+    pub reason: String,
 }
 
-impl EarlierPublication for Publication {
-    type Read = (String, u32, Vec<u64>, i64, String, Vec<String>);
+/// The read that a record is a repeat of, if its row is there.
+#[derive(Debug, Default)]
+pub struct Sought {
+    /// Empty: none is looked for.
+    pub outcome: &'static str,
+    /// Unix milliseconds.
+    pub read_at: i64,
+}
 
-    const COLUMNS: &'static str = "identity, attempt, sequence, arrived_at, source_id, scope";
+/// All deliveries; of the confirmations only the newest of each source and
+/// month, for the order; and the read that is sought. The seventh value is the
+/// outcome, the eighth `read_at`. So what is answered does not grow with the
+/// reads that are recorded.
+const OF_ACCOUNT: &str = "\
+SELECT epoch, publication, claims, holders, {servers} AS servers
+FROM (SELECT epoch, any(({columns})) AS publication,
+             uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders,
+             max(if(notEmpty(publication.3), epoch, 0)) OVER (PARTITION BY publication.5, publication.6) AS newest_in_order
+      FROM {all_servers:{language}_publications}
+      WHERE tenant_id = {tenant:String} AND scope_key = {scope_key:UInt128}
+      GROUP BY epoch)
+WHERE publication.7 = 'delivered' OR epoch = newest_in_order
+   OR (publication.7 = {outcome:String} AND publication.8 = fromUnixTimestamp64Milli({read_at:Int64}, 'UTC'))
+ORDER BY epoch DESC";
+
+impl EarlierPublication for Publication {
+    type Read = (
+        String,
+        u32,
+        Vec<u64>,
+        i64,
+        String,
+        Vec<String>,
+        String,
+        i64,
+        String,
+        String,
+    );
+
+    const COLUMNS: &'static str = "identity, attempt, sequence, arrived_at, source_id, scope, \
+                                   outcome, read_at, content_hash, reason";
+
+    const OF_SCOPE: &'static str = OF_ACCOUNT;
+
+    type Sought = Sought;
+
+    fn parameters(sought: &Sought) -> Vec<(&'static str, String)> {
+        vec![
+            ("outcome", sought.outcome.to_owned()),
+            ("read_at", sought.read_at.to_string()),
+        ]
+    }
 
     fn of(epoch: u64, read: Self::Read) -> Publication {
-        let (identity, attempt, sequence, arrived_at, source_id, scope) = read;
+        let (identity, attempt, sequence, arrived_at, source_id, scope, ..) = read;
+        let (.., outcome, read_at, content_hash, reason) = read;
         Publication {
             epoch,
             identity,
@@ -173,6 +241,10 @@ impl EarlierPublication for Publication {
             arrived_at,
             source_id,
             scope,
+            outcome,
+            read_at,
+            content_hash,
+            reason,
         }
     }
 
@@ -190,7 +262,16 @@ impl EarlierPublication for Publication {
 }
 
 impl Publication {
-    fn candidate(&self) -> Candidate<'_> {
+    pub(crate) fn is_delivery(&self) -> bool {
+        self.outcome == DELIVERED
+    }
+
+    /// Whether it is of this source and of this account's month.
+    pub(crate) fn is_of(&self, source_id: &str, scope: &[String]) -> bool {
+        self.source_id == source_id && self.scope == scope
+    }
+
+    pub(crate) fn candidate(&self) -> Candidate<'_> {
         Candidate {
             // The last of its sequence.
             mapping_version: self.sequence.last().copied().unwrap_or_default(),
@@ -202,8 +283,43 @@ impl Publication {
     }
 }
 
-/// Whether `import` may become its month's. `of_account` are all publications
-/// of its account, the newest first: the source of the newest has the account.
+/// The source that has an account: that of its newest delivery, whatever the
+/// month. A record of a read makes none the owner. `of_account` are the rows of
+/// the account, the newest first.
+pub(crate) fn owner(of_account: &[Publication]) -> Option<&str> {
+    let newest = of_account.iter().find(|row| row.is_delivery())?;
+    Some(&newest.source_id)
+}
+
+/// The newest row of a source's month that has a sequence, a delivery's or an
+/// `unchanged`: what the next one has to come after.
+pub(crate) fn newest_in_order<'a>(
+    of_account: &'a [Publication],
+    source_id: &str,
+    scope: &[String],
+) -> Option<&'a Publication> {
+    let mut rows = of_account.iter();
+    rows.find(|row| same_scope(row, source_id, scope) != SameScope::No)
+}
+
+/// What `row`, one of an account, is to a delivery of `source_id`. Nothing
+/// else decides which rows the next delivery has to come after.
+pub(crate) fn same_scope(row: &Publication, source_id: &str, scope: &[String]) -> SameScope {
+    match () {
+        () if !row.is_of(source_id, scope) => SameScope::No,
+        () if row.is_delivery() => SameScope::Delivery,
+        () if !row.sequence.is_empty() => SameScope::OrderOnly,
+        () => SameScope::No,
+    }
+}
+
+/// By what the rows of an account are found.
+pub(crate) fn scope_key_of(provider: Option<&String>, account: &str) -> u128 {
+    key_of(&json!([provider, account]))
+}
+
+/// Whether `import` may become its month's. `of_account` are the rows of its
+/// account, the newest first.
 pub(crate) fn may_publish(
     newest_version: Option<u64>,
     of_account: &[Publication],
@@ -211,19 +327,71 @@ pub(crate) fn may_publish(
 ) -> Result<(), KeptOut> {
     let candidate = import.candidate();
     may_follow(newest_version, None, &candidate)?;
-    if let Some(newest) = of_account.first()
-        && newest.source_id != import.source_id
+    if let Some(owner) = owner(of_account)
+        && owner != import.source_id
     {
         return Err(KeptOut {
             why: Quarantine::Own(OTHER_SOURCE),
-            by_source: Some(newest.source_id.clone()),
+            by_source: Some(owner.to_owned()),
         });
     }
-    let of_month = of_scope(of_account, import.source_id, import.delivery);
-    let active = of_month.first().map(Publication::candidate);
+    let newest = newest_in_order(of_account, import.source_id, &import.delivery.scope);
+    let active = newest.map(Publication::candidate);
     may_follow(newest_version, active.as_ref(), &candidate)?;
     Ok(())
 }
+
+// --- What is held ---
+
+/// What a source has sent of an account's month, and the last read of it.
+#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
+pub struct MonthHeld {
+    pub billing_account_id: String,
+    /// The month's first day, as days since 1970.
+    pub usage_month: u16,
+    /// Of the source's newest delivery or confirmation; empty without one.
+    pub held_sequence: Vec<u64>,
+    /// Of the content which that stands for.
+    pub held_hash: String,
+    /// Whichever source sent it: its outcome, its time in Unix milliseconds,
+    /// and the sender's reason.
+    pub last_read: (String, i64, String),
+}
+
+const MONTHS_HELD: &str = "\
+SELECT billing_account_id, usage_month,
+       argMaxIf(sequence, epoch, notEmpty(sequence) AND source_id = {source_id:String}) AS held_sequence,
+       argMaxIf(content_hash, epoch, notEmpty(sequence) AND source_id = {source_id:String}) AS held_hash,
+       argMax((outcome, toUnixTimestamp64Milli(read_at), reason), ({order_of_reads})) AS last_read
+FROM {all_servers:carbon_publications}
+WHERE tenant_id = {tenant:String} AND outcome != '' AND usage_month BETWEEN {first:Date} AND {last:Date}
+GROUP BY provider, billing_account_id, usage_month
+HAVING countIf(source_id = {source_id:String}) > 0
+ORDER BY billing_account_id, usage_month
+SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0";
+
+/// The months from `first` to `last` of which `source_id` has sent anything,
+/// by account and then by month. Servers that are behind do no harm: what is
+/// told is a help, and decides nothing.
+pub fn months_held_statement(
+    tables: &CatalogueTables,
+    tenant: &str,
+    source_id: &str,
+    [first, last]: [Month; 2],
+) -> Statement {
+    Statement {
+        tables: tables.table(publications::TABLE),
+        sql: tables.render(&MONTHS_HELD.replace("{order_of_reads}", ORDER_OF_READS)),
+        parameters: vec![
+            (TENANT.parameter, tenant.to_owned()),
+            ("source_id", source_id.to_owned()),
+            ("first", first.first_day()),
+            ("last", last.first_day()),
+        ],
+    }
+}
+
+// --- The row of a delivery ---
 
 pub(crate) fn row(
     month: &Ready<'_, CarbonQl>,
@@ -250,6 +418,11 @@ pub(crate) fn row(
         bases: manifest.map_or_else(Vec::new, |manifest| manifest.publishes.bases.clone()),
         method_version: delivery.own.method_version.clone().unwrap_or_default(),
         cloud_time: delivery.own.cloud_time,
+        outcome: DELIVERED.to_owned(),
+        read_at: delivery.own.read_at,
+        reason: String::new(),
+        content_hash: delivery.content_hash.clone(),
+        sub_accounts: reader::sub_accounts(month.parts.iter().map(HeldPart::summary)),
         arrived_at: month.created_at,
         published_at: epoch.published_at,
         claim_id: epoch.claim_id,
@@ -258,11 +431,89 @@ pub(crate) fn row(
 
 #[cfg(test)]
 mod tests {
+    use pulsus_delivery::publish::of_scope;
     use serde_json::json;
 
     use super::*;
+    use crate::outcomes::UNCHANGED;
     use crate::terms;
     use crate::testing::{CREATE_1, with};
+
+    /// T3: the five rows of the delayed read, and what an import shows beside
+    /// the rows that are no delivery.
+    #[test]
+    fn an_unchanged_moves_the_order() {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        const ON_14: u64 = 1_797_228_000_000;
+        let create = with(CREATE_1, json!({"delivery_id": "b"})).to_string();
+        let delivery = terms::delivery(create.as_bytes()).expect("a create");
+        let on = |day: u64| vec![17, 0, 0, ON_14 + (day - 14) * DAY, 1];
+        let row = |epoch: u64, outcome: &str, day: Option<u64>| Publication {
+            epoch,
+            identity: match outcome {
+                DELIVERED => format!("import {epoch}"),
+                _ => String::new(),
+            },
+            attempt: u32::from(outcome == DELIVERED),
+            sequence: day.map(on).unwrap_or_default(),
+            arrived_at: 0,
+            source_id: "gcp-main".to_owned(),
+            scope: delivery.scope.clone(),
+            outcome: outcome.to_owned(),
+            read_at: 0,
+            content_hash: String::new(),
+            reason: String::new(),
+        };
+        let told = |of_account: &[Publication], day: u64| {
+            let delivery = Delivery {
+                sequence: on(day),
+                ..delivery.clone()
+            };
+            let import = Contender {
+                source_id: "gcp-main",
+                delivery: &delivery,
+                created_at: 1,
+                identity: "this",
+                attempt: 1,
+            };
+            let kept_out = may_publish(Some(1), of_account, &import).err();
+            kept_out.map(|kept_out| kept_out.why.reason())
+        };
+        let forty = row(1, DELIVERED, Some(14));
+        let on_16 = row(2, UNCHANGED, Some(16));
+        let on_18 = row(3, UNCHANGED, Some(18));
+        let denied = row(4, "denied", None);
+        let stale = Some("stale_sequence");
+        let of_16 = [on_16.clone(), forty.clone()];
+        let of_18 = [denied.clone(), on_18, on_16.clone(), forty.clone()];
+        assert_eq!(told(std::slice::from_ref(&forty), 15), None);
+        assert_eq!(told(&of_16, 15), stale);
+        assert_eq!(told(&of_16, 17), None);
+        assert_eq!(told(&of_18, 17), stale);
+        assert_eq!(told(&of_18, 18), Some("sequence_conflict"));
+        assert_eq!(told(&of_18, 19), None);
+
+        // Another source's record takes the account from nobody.
+        let of_two = |outcome: &str| Publication {
+            source_id: "gcp-two".to_owned(),
+            ..row(5, outcome, None)
+        };
+        assert_eq!(told(&[of_two("denied"), forty.clone()], 15), None);
+        assert_eq!(owner(&[of_two("denied"), forty.clone()]), Some("gcp-main"));
+        assert_eq!(owner(&[denied.clone(), of_two(DELIVERED)]), Some("gcp-two"));
+        assert_eq!(owner(std::slice::from_ref(&denied)), None);
+
+        let scope = |of_account: &[Publication]| {
+            let scope = of_scope(of_account, "gcp-main", &delivery);
+            let epochs = scope.deliveries.iter().map(|row| row.epoch).collect();
+            (epochs, scope.newest.map(|row| row.epoch))
+        };
+        let rows = [of_two("denied"), denied.clone(), on_16, forty.clone()];
+        assert_eq!(scope(&rows), (vec![1], Some(2)), "still published");
+        let fifty = row(6, DELIVERED, Some(17));
+        assert_eq!(scope(&[fifty, forty]), (vec![6, 1], Some(6)), "superseded");
+        assert_eq!(scope(&[denied]), (vec![], None));
+    }
 
     /// T9.
     #[test]
@@ -276,6 +527,10 @@ mod tests {
             arrived_at: 0,
             source_id: source_id.to_owned(),
             scope: vec!["GB-1".to_owned(), month.to_owned()],
+            outcome: DELIVERED.to_owned(),
+            read_at: 0,
+            content_hash: String::new(),
+            reason: String::new(),
         };
         let create = with(CREATE_1, json!({})).to_string();
         let delivery = terms::delivery(create.as_bytes()).expect("a create");

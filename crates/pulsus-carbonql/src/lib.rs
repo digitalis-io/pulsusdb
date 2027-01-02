@@ -16,18 +16,22 @@
 //! | [`reader`] | the way through a part |
 //! | `encode` | a row as the insert sends it |
 //! | `checks` | the names of the faults |
+//! | [`outcomes`] | what can become of a read, and the order of reads |
+//! | [`reading`] | what a sender says of a read that made no delivery, and whether it is stored |
 //! | [`publication`] | what a month's publication holds, and which delivery may follow another |
-//! | `log` | the lines that a delivery writes to the log |
+//! | [`log`] | the lines that a delivery writes to the log |
 
 pub mod amounts;
 mod checks;
 mod encode;
 pub mod kind;
-mod log;
+pub mod log;
 pub mod manifest;
+pub mod outcomes;
 pub mod publication;
 pub mod query;
 pub mod reader;
+pub mod reading;
 pub mod record;
 pub mod row_key;
 pub mod terms;

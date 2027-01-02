@@ -1864,7 +1864,11 @@ const COST_IMPORT_BODY: &str = r#"{"delivery_id":"d1","dataset":"CostAndUsage","
 /// Issue #1146: a registration, a manifest and a create of emissions.
 const CARBON_SOURCE_BODY: &str = r#"{"source_id":"gcp-main"}"#;
 const CARBON_MANIFEST_BODY: &str = r#"{"mapping_version":1,"provider":"gcp","unit":"billing_account","row_key":["sub_account_id","sub_account_number","cloud_service","place"],"publishes":{"bases":["location","market"],"scopes_in":"one_row"},"published_by_day":21}"#;
-const CARBON_IMPORT_BODY: &str = r#"{"delivery_id":"gcp-GB-1-2026-11-a","scope":["GB-1","2026-11"],"cloud_time":"2026-12-16T06:00:00Z","method_version":"17","mapping_version":1,"format":"ndjson","rows_per_part":100000,"part_count":1,"row_count":3,"content_hash":"1aee646b741de88098845b2a2e0bba75358e051733a7ae32d345a053fa7cd56b"}"#;
+const CARBON_IMPORT_BODY: &str = r#"{"delivery_id":"gcp-GB-1-2026-11-a","scope":["GB-1","2026-11"],"cloud_time":"2026-12-16T06:00:00Z","read_at":"2026-12-16T06:05:00Z","method_version":"17","mapping_version":1,"format":"ndjson","rows_per_part":100000,"part_count":1,"row_count":3,"content_hash":"1aee646b741de88098845b2a2e0bba75358e051733a7ae32d345a053fa7cd56b"}"#;
+
+/// Issue #1148: a read of a month that was refused by the cloud.
+const CARBON_READ_BODY: &str =
+    r#"{"scope":["GB-1","2026-11"],"outcome":"denied","read_at":"2026-12-20T06:00:00Z"}"#;
 
 /// Issue #829: `render`'s base request: a type, the empty selector and the
 /// same window, in seconds.
@@ -2268,6 +2272,28 @@ static MANIFEST: &[RouteSpec] = &[
         doc_ref: DocRef::Verbatim,
         success_status: 503,
         base_query: CARBON_IMPORT_BODY,
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/carbon/sources/{source_id}/reads",
+        methods: &[Method::Post],
+        surface: Surface::DeliveryApi("CarbonQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: CARBON_READ_BODY,
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/carbon/sources/{source_id}/held",
+        methods: &[Method::Get],
+        surface: Surface::DeliveryApi("CarbonQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "from=2026-10&to=2026-11",
         cases: &[],
     },
     RouteSpec {

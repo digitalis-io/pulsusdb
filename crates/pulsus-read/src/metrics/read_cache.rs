@@ -1247,11 +1247,14 @@ impl<'a> Uncopied<'a> {
         // SAFETY: `total` is the sum of every run's points, and the loop, not
         // left early here, wrote a slot for each of them, in order.
         let all: Arc<[(i64, f64)]> = unsafe { all.assume_init() };
-        self.series
-            .iter()
-            .zip(ranges)
-            .map(|((labels, _), range)| ((*labels).clone(), Points::Flat(Arc::clone(&all), range)))
-            .collect()
+        let mut series = Vec::with_capacity(self.series.len());
+        for ((labels, _), range) in self.series.iter().zip(ranges) {
+            if request_memory::stopped() {
+                break;
+            }
+            series.push(((*labels).clone(), Points::Flat(Arc::clone(&all), range)));
+        }
+        series
     }
 }
 
@@ -3352,6 +3355,14 @@ mod tests {
             assert_eq!(merged, Some(QueryResult::Matrix(Vec::new())));
         })
         .await;
+        // The points of all 200 series are copied, then the labels of 3.
+        let request = request_memory::Requests::default().enter("/q", "id");
+        request.stop_after(203);
+        let labelled = async {
+            let uncopied = Uncopied::of_answer(&answer, params.start_ms, params.end_ms, 0);
+            uncopied.expect("points").float_series().len()
+        };
+        assert_eq!(request_memory::scope(request, labelled).await, 3);
     }
 
     /// Issue #990: a request that fills the cache, and one that makes an

@@ -137,8 +137,10 @@ pub(crate) const ROUTE_TEMPLATES: &[&str] = &[
     "/api/v1/carbon/imports/{import_id}/parts/{part}",
     "/api/v1/carbon/imports/{import_id}/replay",
     "/api/v1/carbon/sources",
+    "/api/v1/carbon/sources/{source_id}/held",
     "/api/v1/carbon/sources/{source_id}/imports",
     "/api/v1/carbon/sources/{source_id}/manifests/{mapping_version}",
+    "/api/v1/carbon/sources/{source_id}/reads",
     "/api/v1/cost/imports/{import_id}",
     "/api/v1/cost/imports/{import_id}/commit",
     "/api/v1/cost/imports/{import_id}/parts/{part}",
@@ -682,7 +684,7 @@ mod tests {
             ROUTE_TEMPLATES.windows(2).all(|w| w[0] < w[1]),
             "{ROUTE_TEMPLATES:?}"
         );
-        assert_eq!(ROUTE_TEMPLATES.len(), 163);
+        assert_eq!(ROUTE_TEMPLATES.len(), 165);
         assert!(
             ROUTE_TEMPLATES
                 .iter()
@@ -919,8 +921,8 @@ mod tests {
         let app = Router::new()
             .route(
                 "/api/v1/query",
-                get(|Query(q): Query<HashMap<String, String>>| async move {
-                    StatusCode::from_u16(q["s"].parse().unwrap()).unwrap()
+                get(|Query(asked): Query<HashMap<String, String>>| async move {
+                    StatusCode::from_u16(asked["s"].parse().unwrap()).unwrap()
                 }),
             )
             .layer(RequestMetricsLayer::new(metrics));

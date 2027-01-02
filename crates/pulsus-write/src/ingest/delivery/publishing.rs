@@ -13,12 +13,12 @@ use pulsus_delivery::import::LOAD_FAILED;
 use pulsus_delivery::kind::DataKind;
 use pulsus_delivery::log::Event;
 use pulsus_delivery::publications::{NewestEpoch, newest_epoch, scope_publications};
-use pulsus_delivery::publish::{ExtentOf, Next, Ready, lines_held, next, ready};
+use pulsus_delivery::publish::{ExtentOf, KeptOut, Next, Ready, lines_held, next, ready};
 use pulsus_delivery::sources::newest_manifest;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
-use super::checking::Committed;
+use super::checking::{Checks, Committed};
 use super::receive::now_ms;
 
 /// How long the lines are waited for, and how long one tenant's other
@@ -59,18 +59,19 @@ impl Turns {
 
 /// What one try has come to, for its line in the log.
 #[derive(Debug, Default)]
-struct Try {
+pub struct Try {
     /// The last one it claimed.
-    epoch: Option<u64>,
+    pub epoch: Option<u64>,
     /// How many epochs another took first.
-    lost_epochs: u64,
+    pub lost_epochs: u64,
 }
 
-/// How the claim of an epoch ended.
-enum Claimed<Kind: DataKind> {
-    Ours,
-    /// None was claimed, for this reason.
-    Not(Next<Kind>),
+/// What is made of the rows that were read.
+#[derive(Debug)]
+pub struct Decision<Row, Answer> {
+    /// To be claimed for the epoch, before there is an answer.
+    pub claims: Option<Row>,
+    pub answer: Answer,
 }
 
 /// Publishes `import`, which has passed its check, or records why it cannot
@@ -127,22 +128,33 @@ async fn try_to_publish<Kind: DataKind>(
     let version = import.delivery.mapping_version;
     let decide = |newest: NewestEpoch| async move {
         let seen = &newest.scope_epochs;
-        let under_key = scope_publications::<Kind>(client, tables, tenant, scope_key, seen).await?;
+        let sought = Default::default();
+        let under_key =
+            scope_publications::<Kind>(client, tables, tenant, scope_key, &sought, seen).await?;
         let manifests = newest_manifest(client, tables, tenant, source_id, version).await?;
         let source = Registered::read(&manifests)?;
         let claim_id = claim::new_claim_id()?;
-        Ok(next(
-            &newest,
-            &under_key,
-            &source,
-            ready,
-            now_ms(),
-            claim_id,
-        ))
+        let next = next(&newest, &under_key, &source, ready, now_ms(), claim_id);
+        Ok(match next {
+            Next::Claim(row) => Decision {
+                claims: Some(*row),
+                answer: Ended::Published,
+            },
+            Next::Refused(kept_out) => Decision {
+                claims: None,
+                answer: Ended::Refused(kept_out),
+            },
+            Next::Done => Decision {
+                claims: None,
+                answer: Ended::PublishedBefore,
+            },
+        })
     };
-    match claim_next_epoch::<Kind, _>(client, tables, tenant, scope_key, this_try, decide).await? {
-        Claimed::Ours => in_words("published"),
-        Claimed::Not(Next::Refused(kept_out)) => {
+    let ended = claim_next_epoch::<Kind, _, _>(client, tables, tenant, scope_key, this_try, decide);
+    match ended.await? {
+        Ended::Published => in_words("published"),
+        Ended::PublishedBefore => in_words("already_published"),
+        Ended::Refused(kept_out) => {
             Kind::log(Event::KeptOut {
                 import: &import.id,
                 source_id,
@@ -150,28 +162,35 @@ async fn try_to_publish<Kind: DataKind>(
             });
             record(client, tables, import, kept_out.why.reason()).await
         }
-        Claimed::Not(_) => in_words("already_published"),
     }
+}
+
+/// How a try to publish has ended.
+enum Ended {
+    Published,
+    PublishedBefore,
+    Refused(KeptOut),
 }
 
 fn in_words(outcome: &str) -> Result<Option<String>, ClaimError> {
     Ok(Some(outcome.to_owned()))
 }
 
-/// Claims the tenant's next epoch for the row that `decide` makes of the
-/// newest one, which is read before anything that `decide` reads. Is the
-/// epoch lost to another row, both are done again.
-async fn claim_next_epoch<Kind, Decided>(
+/// Claims the tenant's next epoch for the row that `decide` makes, if it makes
+/// one, and answers what `decide` does. It is handed the newest epoch, which is
+/// read before anything that it reads. Is the epoch lost to another row, both
+/// are done again.
+async fn claim_next_epoch<Kind, Answer, Decided>(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
     this_try: &mut Try,
     decide: impl Fn(NewestEpoch) -> Decided,
-) -> Result<Claimed<Kind>, ClaimError>
+) -> Result<Answer, ClaimError>
 where
     Kind: DataKind,
-    Decided: Future<Output = Result<Next<Kind>, ClaimError>>,
+    Decided: Future<Output = Result<Decision<Kind::PublicationRow, Answer>, ClaimError>>,
 {
     // A later read has to show the epoch that was lost.
     let mut seen = 0;
@@ -183,13 +202,13 @@ where
             }
         })?;
         let epoch = newest.next();
-        let row = match decide(newest).await? {
-            Next::Claim(row) => *row,
-            other => return Ok(Claimed::Not(other)),
+        let Decision { claims, answer } = decide(newest).await?;
+        let Some(row) = claims else {
+            return Ok(answer);
         };
         this_try.epoch = Some(epoch);
         match claim::claim(client, tables, row).await {
-            Ok(Standing::Ours(_)) => return Ok(Claimed::Ours),
+            Ok(Standing::Ours(_)) => return Ok(answer),
             Ok(Standing::Theirs(_)) => {
                 this_try.lost_epochs += 1;
                 seen = epoch;
@@ -201,6 +220,32 @@ where
                 return Err(failure);
             }
         }
+    }
+}
+
+impl Checks {
+    /// Claims an epoch for a row that no import has, as a publication claims
+    /// its own: by what `decide` makes of the rows it reads. `None`: the
+    /// tenant's others took too long.
+    pub async fn claim_epoch<Kind, Answer, Decided>(
+        &self,
+        client: &ChClient,
+        tables: &CatalogueTables,
+        tenant: &str,
+        scope_key: u128,
+        this_try: &mut Try,
+        decide: impl Fn(NewestEpoch) -> Decided,
+    ) -> Result<Option<Answer>, ClaimError>
+    where
+        Kind: DataKind,
+        Decided: Future<Output = Result<Decision<Kind::PublicationRow, Answer>, ClaimError>>,
+    {
+        let Some(_turn) = self.turns.take::<Kind>(tenant).await else {
+            return Ok(None);
+        };
+        let answer =
+            claim_next_epoch::<Kind, _, _>(client, tables, tenant, scope_key, this_try, decide);
+        answer.await.map(Some)
     }
 }
 

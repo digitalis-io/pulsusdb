@@ -1434,6 +1434,8 @@ impl MetricsEngine {
                 Err(Decline::Out(outcome)) => return decline(outcome),
                 Err(Decline::Refused(e)) => return fail(e),
             };
+            // A list cut short is read nowhere, here or on another server.
+            request_memory::pause().await;
             let reads: Vec<Read<'_>> = of_read
                 .iter()
                 .map(|&i| {
@@ -1602,6 +1604,8 @@ impl MetricsEngine {
                 && !alone
                 && !reads.is_empty()
             {
+                // Told to stop while this server's store was read: none is asked.
+                request_memory::pause().await;
                 let body = Bytes::from(wire::gzip(&wire::encode_request(
                     tenant.as_str(),
                     limit,

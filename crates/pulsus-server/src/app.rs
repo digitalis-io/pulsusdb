@@ -254,9 +254,9 @@ pub(crate) fn outer_layers(
         // compressing an answer as writing it.
         .layer(crate::slow_query::CompressionClock);
     Ok(match metrics {
-        Some(t) => router.layer(
+        Some(metrics) => router.layer(
             tower::ServiceBuilder::new()
-                .layer(crate::request_metrics::RequestMetricsLayer::new(t))
+                .layer(crate::request_metrics::RequestMetricsLayer::new(metrics))
                 .layer(middleware::cors_layer(config)?),
         ),
         None => router.layer(middleware::cors_layer(config)?),
@@ -1250,7 +1250,7 @@ mod tests {
             .collect();
         let expected: std::collections::BTreeSet<&str> =
             ROUTE_TEMPLATES.iter().copied().chain([UNMATCHED]).collect();
-        assert_eq!(expected.len(), 164);
+        assert_eq!(expected.len(), 166);
         assert_eq!(seen, expected, "{text}");
     }
 
@@ -1622,7 +1622,7 @@ mod tests {
             crate::traces_api::EXPLAIN_ONLY_ROUTES,
             crate::profiles_api::EXPLAIN_ONLY_ROUTES,
         ];
-        for (pattern, method, _) in lists.iter().flat_map(|l| l.iter()) {
+        for (pattern, method, _) in lists.iter().flat_map(|routes| routes.iter()) {
             // `{x}` becomes `x`.
             let path = pattern.replace(['{', '}'], "");
             let mut builder = Request::builder()

@@ -74,11 +74,7 @@ impl Figures {
         let (wholes, parts): (Vec<FigureRow>, Vec<FigureRow>) =
             rows.into_iter().partition(|row| row.whole == 1);
         if parts.len() as u64 > most_series {
-            let text = format!(
-                "the answer has more than {most_series} series (PULSUS_CARBON_MAX_SERIES); \
-                 group by fewer labels"
-            );
-            return Err(LanguageError::new(Code::QueryLimitExceeded, text));
+            return Err(too_many_series(most_series));
         }
         let wholes = wholes.into_iter().map(|row| (row.basis.clone(), row));
         let mut wholes: BTreeMap<String, FigureRow> = wholes.collect();
@@ -125,6 +121,14 @@ impl Figures {
         series.sort_unstable_by(|one, other| one.labels.cmp(&other.labels));
         series
     }
+}
+
+pub(super) fn too_many_series(most_series: u64) -> LanguageError {
+    let text = format!(
+        "the answer has more than {most_series} series (PULSUS_CARBON_MAX_SERIES); \
+         group by fewer labels"
+    );
+    LanguageError::new(Code::QueryLimitExceeded, text)
 }
 
 pub(super) fn months_of(numbers: &[u32]) -> Vec<Month> {

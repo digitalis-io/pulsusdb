@@ -1,7 +1,7 @@
 //! What a create has to say of an account's month, and the sequence that
 //! PulsusDB makes of it: a sender never counts its deliveries.
 
-use chrono::{DateTime, Months, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime};
 use pulsus_delivery::create::{
     Delivery, Terms, content_hash, delivery_id, manifest, part_count, rows_per_part,
 };
@@ -18,6 +18,7 @@ pub(crate) const FIELDS: &[Field] = &[
     required("delivery_id", delivery_id),
     required("scope", scope),
     required("cloud_time", cloud_time),
+    required("read_at", utc_time),
     optional("method_version", method_version),
     required("mapping_version", whole_number),
     required("format", format_name),
@@ -27,7 +28,6 @@ pub(crate) const FIELDS: &[Field] = &[
     required("content_hash", content_hash),
     optional("validate_only", true_or_false),
     optional("manifest", manifest),
-    refused("read_at", NOT_YET),
     refused("accounts", NOT_YET),
 ];
 
@@ -39,6 +39,8 @@ pub struct EmissionTerms {
     pub cloud_time: i64,
     /// As it was sent; `None` when the cloud names none.
     pub method_version: Option<String>,
+    /// When the sender began to read the month, in Unix milliseconds.
+    pub read_at: i64,
 }
 
 /// A create's body.
@@ -58,12 +60,12 @@ pub fn month_name(delivery: &Delivery<CarbonQl>) -> &str {
 
 pub(crate) fn terms(body: &Object) -> Terms<EmissionTerms> {
     let scope = texts_of(body, "scope");
-    let month = scope.get(1).and_then(|month| Month::parse(month));
     let method_version = body.get("method_version").and_then(Value::as_str);
     let own = EmissionTerms {
-        month: month.unwrap_or_default(),
-        cloud_time: time(&text_of(body, "cloud_time")).unwrap_or_default(),
+        month: month_of(&scope),
+        cloud_time: time_of(body, "cloud_time"),
         method_version: method_version.map(str::to_owned),
+        read_at: time_of(body, "read_at"),
     };
     let mapping_version = body["mapping_version"].as_u64().unwrap_or_default();
     Terms {
@@ -71,6 +73,17 @@ pub(crate) fn terms(body: &Object) -> Terms<EmissionTerms> {
         sequence: sequence(&own, mapping_version),
         own,
     }
+}
+
+/// The month of a scope that has passed its check.
+pub(crate) fn month_of(scope: &[String]) -> Month {
+    let month = scope.get(1).and_then(|month| Month::parse(month));
+    month.unwrap_or_default()
+}
+
+/// A time that has passed its check.
+pub(crate) fn time_of(body: &Object, name: &str) -> i64 {
+    time(&text_of(body, name)).unwrap_or_default()
 }
 
 /// Method version, the cloud's time, mapping version: the later delivery is
@@ -82,14 +95,20 @@ fn sequence(terms: &EmissionTerms, mapping_version: u64) -> Vec<u64> {
     sequence
 }
 
-/// How far a cloud's time may be ahead of PulsusDB's clock.
+/// How far a time that is sent may be ahead of PulsusDB's clock.
 const AHEAD_MS: i64 = 5 * 60 * 1000;
 
-/// What a new delivery has to satisfy; `now` is in Unix milliseconds. A
-/// time ahead of it would keep out every later delivery.
+/// What a new delivery has to satisfy; `now` is in Unix milliseconds.
 pub(crate) fn against(delivery: &Delivery<CarbonQl>, now: i64) -> Result<(), Refusal> {
-    match delivery.own.cloud_time > now + AHEAD_MS {
-        true => Err(Refusal::new("cloud_time", "is in the future")),
+    is_past("cloud_time", delivery.own.cloud_time, now)?;
+    is_past("read_at", delivery.own.read_at, now)
+}
+
+/// Whether the field `name` may say this time. One that is far ahead would
+/// keep out what comes later.
+pub(crate) fn is_past(name: &str, time: i64, now: i64) -> Result<(), Refusal> {
+    match time > now + AHEAD_MS {
+        true => Err(Refusal::new(name, "is in the future")),
         false => Ok(()),
     }
 }
@@ -115,6 +134,30 @@ impl Month {
         })
     }
 
+    /// Its first day, as a statement's parameter has it.
+    pub(crate) fn first_day(self) -> String {
+        date_of(self.first).to_string()
+    }
+
+    /// The month of that first day, such as `2026-11`.
+    pub fn name_of(first: u16) -> String {
+        date_of(first).format("%Y-%m").to_string()
+    }
+
+    /// How many months it is after `earlier`; below 0 if it is before it.
+    pub(crate) fn after(self, earlier: Month) -> i32 {
+        let number = |month: Month| {
+            let first = date_of(month.first);
+            first.year() * 12 + first.month0() as i32
+        };
+        number(self) - number(earlier)
+    }
+
+    /// When it begins, in Unix milliseconds.
+    pub(crate) fn begin(self) -> i64 {
+        i64::from(self.first) * DAY_MS
+    }
+
     /// When it is over, in Unix milliseconds.
     fn end(self) -> i64 {
         i64::from(self.next) * DAY_MS
@@ -133,6 +176,11 @@ fn has_shape(text: &str, shape: &str) -> bool {
 
 fn date(text: &str) -> Option<NaiveDate> {
     has_shape(text, "0000-00-00").then(|| text.parse().ok())?
+}
+
+/// The day so many days after the beginning of 1970.
+fn date_of(days: u16) -> NaiveDate {
+    NaiveDate::default() + Days::new(days.into())
 }
 
 /// Since 1970.
@@ -163,7 +211,7 @@ fn time(text: &str) -> Option<i64> {
 
 // --- The checks ---
 
-fn scope(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+pub(crate) fn scope(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     if let Some([Value::String(account), Value::String(month)]) =
         value.as_array().map(Vec::as_slice)
         && !account.is_empty()
@@ -174,11 +222,17 @@ fn scope(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     place.refuse(r#"must be the account and the month, such as ["GB-1","2026-11"]"#)
 }
 
+pub(crate) fn utc_time(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str().and_then(time) {
+        Some(_) => Ok(()),
+        None => place.refuse("must be a UTC time such as 2026-12-16T06:00:00Z"),
+    }
+}
+
 /// The scope stands before it in the list, and has passed.
-fn cloud_time(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    let Some(sent) = value.as_str().and_then(time) else {
-        return place.refuse("must be a UTC time such as 2026-12-16T06:00:00Z");
-    };
+pub(crate) fn cloud_time(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    utc_time(value, place)?;
+    let sent = value.as_str().and_then(time).unwrap_or_default();
     let name = place.body["scope"][1].as_str().unwrap_or_default();
     let end = Month::parse(name).unwrap_or_default().end();
     if sent >= end {
@@ -189,7 +243,7 @@ fn cloud_time(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     place.refuse(format!("must not be before {end}, the end of {name}"))
 }
 
-fn method_version(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+pub(crate) fn method_version(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value.as_str().and_then(version::numbers) {
         Some(_) => Ok(()),
         None => place.refuse(version::RULE),
@@ -269,7 +323,9 @@ mod tests {
         let early = "cloud_time: must not be before 2026-12-01T00:00:00Z, the end of 2026-11";
         let before = json!({"cloud_time": "2026-11-30T23:59:59Z"});
         assert_eq!(refusal(before), early);
-        let at_end = accepted(json!({"cloud_time": "2026-12-01T00:00:00Z"}));
+        let at_end = accepted(json!({
+            "cloud_time": "2026-12-01T00:00:00Z", "read_at": "2026-12-01T00:00:00Z",
+        }));
         assert_eq!(at_end.own.cloud_time, DECEMBER_1);
         let in_places = accepted(json!({"cloud_time": "2026-12-01T00:00:00.25Z"}));
         assert_eq!(in_places.own.cloud_time, DECEMBER_1 + 250);
@@ -279,6 +335,13 @@ mod tests {
         let ahead = against(&at_end, DECEMBER_1 - five_minutes - 1);
         let ahead = ahead.map_err(|refusal| refusal.to_string());
         assert_eq!(ahead, Err("cloud_time: is in the future".to_owned()));
+        let read_at = json!({
+            "cloud_time": "2026-12-01T00:00:00Z", "read_at": "2026-12-01T00:05:00.001Z",
+        });
+        let read = accepted(read_at);
+        assert_eq!(against(&read, DECEMBER_1 + 1), Ok(()));
+        let ahead = against(&read, DECEMBER_1).map_err(|refusal| refusal.to_string());
+        assert_eq!(ahead, Err("read_at: is in the future".to_owned()));
 
         let version = "method_version: must be one to three whole numbers, such as 17 or v3.0.1";
         for sent in [
@@ -317,7 +380,11 @@ mod tests {
             ),
             (json!({"validate_only": true}), "manifest: is required"),
             (json!({"manifest": {}}), "manifest: only with validate_only"),
-            (json!({"read_at": "x"}), "read_at: not accepted yet"),
+            (json!({"read_at": null}), "read_at: is required"),
+            (
+                json!({"read_at": "2026-12-16"}),
+                "read_at: must be a UTC time such as 2026-12-16T06:00:00Z",
+            ),
             (json!({"accounts": []}), "accounts: not accepted yet"),
             (json!({"sequence": [1]}), "sequence: unknown field"),
             (json!({"dataset": "x"}), "dataset: unknown field"),

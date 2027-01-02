@@ -17,6 +17,7 @@ use crate::errors::DeliveryError;
 use crate::import::{COMMIT_STEP, COMMITTED, EXPIRED, ImportState, Place};
 use crate::kind::DataKind;
 use crate::publications::SourcePublication;
+use crate::publish::OfScope;
 
 const IDENTITY: KeyColumn = KeyColumn {
     column: "identity",
@@ -286,8 +287,8 @@ pub struct Attempt<Kind: DataKind> {
     pub attempt: u32,
     pub import: Import,
     pub steps: Vec<Step>,
-    /// Every publication of its scope, the newest first, once they are read.
-    pub publications: Option<Vec<Kind::Publication>>,
+    /// What its scope has, once that is read.
+    pub publications: Option<OfScope<Kind::Publication>>,
 }
 
 /// One step that was taken.
